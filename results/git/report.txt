@@ -1,0 +1,32 @@
+make test failed with exit code 2 after 9 min 35 s, 497,694 lines.
+303 lines are new against 2 good runs.
+The 20 that look most like the reason:
+
+   22,955      fatal: Unable to create temporary file '/home/user/real/git/t/trash directory.t0070-fundamental/doesnotexist/testNxIK8Y': No such file or directory
+   79,582      error: 'grep Deleted branch broken...ref (was broken) output' didn't find a match in:
+   79,583  x5  <File 'output' is empty>
+   79,764  x2  error: 'grep Deleted branch badname (was refs/heads/broken\.\.\.ref) output' didn't find a match in:
+   80,109      error: 'grep Deleted branch broken...symref (was refs/heads/main) output' didn't find a match in:
+   80,125      not ok 25 - branch -d can delete symref with broken name
+   80,220      error: 'grep Deleted branch broken...symref (was refs/heads/idonotexist) output' didn't find a match in:
+   80,253      not ok 27 - branch -d can delete dangling symref with broken name
+   80,255      #  printf "ref: refs/heads/idonotexist\n" >.git/refs/heads/broken...symref &&
+  126,715      -Deleted branch symref (was refs/heads/target).
+  126,716      not ok 80 - deleting a symref
+  126,784      -Deleted branch dangling-symref (was nowhere).
+  126,785      not ok 81 - deleting a dangling symref
+  126,787      #  git symbolic-ref refs/heads/dangling-symref nowhere &&
+  126,837      -Deleted branch self-reference (was refs/heads/self-reference).
+  126,838      not ok 82 - deleting a self-referential symref
+  126,840      #  git symbolic-ref refs/heads/self-reference refs/heads/self-reference &&
+  128,238      -Deleted branch my7 (was da664a6).
+  128,239      not ok 94 - test deleting branch without config
+  386,969      error: Cannot merge binary files: .merge_file_ILaZhd
+
+missing, though every good run had it
+  rand      reverse   1025        2     [master (root-commit) d79ce16] one
+  ok 23 - usage: incompatible options: -t and --batch-check
+  ok 1911 - checkout attr=auto ident aeol=crlf core.autocrlf=true core.eol=crlf file=LF
+  and 123 more kinds
+
+the whole output: /home/user/.cache/tourniquet/home-user-real-git-c4ec598d/make-test-4cc89458/last.log

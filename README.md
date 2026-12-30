@@ -118,9 +118,9 @@ The report took 0.73 seconds on a 4-core machine with the file in memory. Counti
 
 ## Limits
 
-- The macOS builds were made on Linux and have not been run on a Mac yet.
+- The macOS builds were only tested on GitHub's Mac machines, with a short script.
 - There is no Windows build. The Linux build has not been tried in WSL.
-- `tourniquet ci` needs the `gh` command. It was tested with recorded answers, not yet with GitHub itself.
+- `tourniquet ci` needs the `gh` command. It was tested with recorded answers, not yet with a real failed run on GitHub.
 - The hook was tested with the messages that Claude Code sends, not yet in a running session.
 - Programs that need a terminal, such as editors, don't work with it.
 - Text that is different in every run and has no digits, such as random names, is reported as new.

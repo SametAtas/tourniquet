@@ -1,0 +1,112 @@
+/// `tourniquet mcp`: the program as tools for an AI agent, over the Model Context Protocol. One JSON
+/// message a line, in and out. The answers are the same reports a person gets, without colours.
+namespace tourniquet
+
+priv const TOOLS: str = "{\"tools\":[{\"name\":\"find_incidents\",\"description\":\"Read a whole log file of any size and find the places where it changed. Returns the incidents, strongest first, each with its log lines in the order they came, then the other rare lines. Use this before reading or grepping the log.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path of the log file\"},\"max_lines\":{\"type\":\"integer\",\"description\":\"At most this many log lines in the answer (60)\"}},\"required\":[\"path\"]},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"compare_logs\",\"description\":\"Compare the log of a bad run with the log of a good run. Returns the kinds of line the good log never had, those that come far more often, and those that went missing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"good\":{\"type\":\"string\",\"description\":\"Path of the log of the good run\"},\"bad\":{\"type\":\"string\",\"description\":\"Path of the log of the bad run\"},\"max_lines\":{\"type\":\"integer\"}},\"required\":[\"good\",\"bad\"]},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"show_lines\",\"description\":\"Show the lines around one line number of a log, for example around a line that find_incidents returned.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"description\":\"Line number, from 1\"},\"count\":{\"type\":\"integer\",\"description\":\"How many lines to show (20)\"}},\"required\":[\"path\",\"line\"]},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"same_kind\",\"description\":\"Count every line of the same kind as one line of a log, and show when they came.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"description\":\"Line number, from 1\"}},\"required\":[\"path\",\"line\"]},\"annotations\":{\"readOnlyHint\":true}}]}"
+
+/// The result of a tool call: the text, and whether it is an error.
+struct Answer { text: std.bytes.Bytes, bad: bool }
+
+priv fn sorry(why: str) -> Answer {
+    let text = std.bytes.Bytes.new()
+    text.push_str(why)
+    Answer { text: move text, bad: true }
+}
+
+priv fn call(name: str, args: [u8]) -> Answer needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    let compare = name.eq("compare_logs")
+    let known = compare || name.eq("find_incidents") || name.eq("show_lines") || name.eq("same_kind")
+    if !known { return sorry("there is no tool called ${name}") }
+    let path = text_of(field(args, if compare { "bad" } else { "path" }))
+    let good = text_of(field(args, "good"))
+    if path.len() == 0 || (compare && good.len() == 0) { return sorry("a path is missing") }
+    // standard input carries the protocol
+    if path.eq("-") || good.eq("-") { return sorry("give the path of a file") }
+    let line = number_of(field(args, "line"), 0)
+    if line == 0 && (name.eq("show_lines") || name.eq("same_kind")) { return sorry("a line number is missing") }
+    let out = std.bytes.Bytes.new()
+    let style = Style { room: number_of(field(args, "max_lines"), 60), color: false }
+    let map = try { washed(open(path)?) } catch { _ => { return sorry("can't read ${path}") } }
+    let data = map.view_of()
+    if name.eq("find_incidents") {
+        write_report(mut out, data, fold(data), style)
+    } else if name.eq("show_lines") {
+        write_lines(mut out, data, line, number_of(field(args, "count"), 20), false)
+    } else if name.eq("same_kind") {
+        write_same(mut out, data, line, 20, false)
+    } else {
+        let before = try { washed(open(good)?) } catch { _ => { shut(move map); return sorry("can't read ${good}") } }
+        let old = before.view_of()
+        let log = fold(old)
+        let known = Memory.new()
+        known.learn(old, log)
+        write_diff(mut out, known, old, log, data, fold(data), style)
+        shut(move before)
+    }
+    shut(move map)
+    Answer { text: move out, bad: false }
+}
+
+priv fn reply(id: [u8], field: str, body: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id)
+    out.push_str(",\"${field}\":")
+    out.push_bytes(body)
+    out.push_str("}\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn refuse(id: [u8], code: str, why: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"code\":${code},\"message\":")
+    push_json(mut body, why)
+    body.push_str("}")
+    reply(id, "error", body.view_of())?
+}
+
+/// Answers one message.
+priv fn answer(message: [u8]) needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let none = std.bytes.of_str("null")
+    if !is_object(message) { refuse(none.view_of(), "-32700", "that is not a JSON object")?; return }
+    let method = text_of(field(message, "method"))
+    let id = field(message, "id")
+    // a message with no id gets no answer
+    if method.len() == 0 || id.len == 0 { return }
+    let params = field(message, "params")
+    let body = std.bytes.Bytes.new()
+    if method.eq("initialize") {
+        let version = text_of(field(params, "protocolVersion"))
+        body.push_str("{\"protocolVersion\":")
+        push_json(mut body, if version.len() > 0 { version } else { "2025-06-18" })
+        body.push_str(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tourniquet\",\"version\":\"3.0.0\"}}")
+    } else if method.eq("ping") {
+        body.push_str("{}")
+    } else if method.eq("tools/list") {
+        body.push_str(TOOLS)
+    } else if method.eq("tools/call") {
+        let got = call(text_of(field(params, "name")), field(params, "arguments"))
+        body.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+        push_json(mut body, got.text.into_str_lossy())
+        body.push_str("}],\"isError\":${got.bad}}")
+    } else {
+        refuse(id, "-32601", "there is no method ${method}")?
+        return
+    }
+    reply(id, "result", body.view_of())?
+}
+
+/// Serves until the end of standard input.
+pub fn serve() needs { std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut buffer)? == 0 { break }
+        let from = 0u64
+        for i in 0..buffer.len() {
+            if buffer.byte(i) != 10 { continue }
+            if i > from { answer(buffer.view_of()[from..i])? }
+            from = i + 1
+        }
+        buffer.consume(from)
+    }
+}

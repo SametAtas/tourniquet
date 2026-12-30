@@ -1,0 +1,26 @@
+/// The small JSON reader and writer behind `tourniquet mcp`.
+namespace tourniquet
+
+test "fields are found past strings, lists and objects" {
+    let s = std.bytes.of_str(" { \"a\" : [1, {\"id\": 5}, \"]}\"], \"b\\\"\": 2, \"id\" : 17 , \"p\":{\"path\":\"/x y\"}}")
+    let v = s.view_of()
+    assert is_object(v)
+    assert number_of(field(v, "id"), 0) == 17
+    assert text_of(field(field(v, "p"), "path")).eq("/x y")
+    assert field(v, "path").len == 0
+}
+
+priv fn object(s: str) -> bool { let b = std.bytes.of_str(s); is_object(b.view_of()) }
+
+test "text that is not one object is refused" {
+    assert object("{}") && object(" {\"a\":{}} ")
+    assert !object("") && !object("[1]") && !object("{\"a\":1") && !object("{} x") && !object("hello")
+}
+
+test "strings are read and written with their escapes" {
+    let s = std.bytes.of_str("\"tab\\t quote\\\" slash\\/ e\\u00e9 smile\\ud83d\\ude00\"")
+    assert text_of(s.view_of()).eq("tab\t quote\" slash/ eé smile😀")
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, "a\"b\\c\nd\te")
+    assert out.into_str_lossy().eq("\"a\\\"b\\\\c\\nd\\u0009e\"")
+}

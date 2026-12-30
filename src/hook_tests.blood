@@ -1,0 +1,34 @@
+/// What the hook does to a command line, and what it leaves alone.
+namespace tourniquet
+
+priv fn becomes(line: str, want: str) -> bool {
+    match rewrite(line) { .Some(got) => got.eq(want), .None => want.len() == 0 }
+}
+
+test "tests and builds get tourniquet in front" {
+    assert becomes("npm test", "tourniquet npm test")
+    assert becomes("cd app && npm run test:unit -- --watch=false", "cd app && tourniquet npm run test:unit -- --watch=false")
+    assert becomes("CI=1 python -m pytest tests/ -x", "CI=1 tourniquet python -m pytest tests/ -x")
+    assert becomes("cargo build --release && cargo test", "tourniquet cargo build --release && tourniquet cargo test")
+    assert becomes("./node_modules/.bin/jest", "tourniquet ./node_modules/.bin/jest")
+}
+
+test "the tail that hides the reason goes away" {
+    assert becomes("npm test 2>&1 | tail -20", "tourniquet npm test")
+    assert becomes("pytest -q | head -50; echo done", "tourniquet pytest -q ; echo done")
+    assert becomes("go test ./... 2>&1", "tourniquet go test ./...")
+}
+
+test "everything else stays as it is" {
+    assert becomes("ls -la", "")
+    assert becomes("npm install", "")
+    assert becomes("git log | grep test", "")
+    assert becomes("npm test | grep -c ok", "")
+    assert becomes("npm test > out.txt", "")
+    assert becomes("tourniquet npm test", "")
+    assert becomes("echo 'npm test'", "")
+    assert becomes("for f in *; do make test; done | (cat)", "")
+    assert becomes("make build &", "")
+    assert becomes("python app.py", "")
+    assert becomes("echo \"unclosed; npm test", "")
+}

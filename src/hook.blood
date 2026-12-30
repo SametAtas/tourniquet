@@ -1,0 +1,175 @@
+/// `tourniquet hook`: a hook for Claude Code. It gets a shell command as JSON before the agent runs it. If
+/// the command is a test or a build, the answer is the same command with `tourniquet` in front. A pipe into
+/// `tail` or `head` behind it is removed, because `tourniquet` needs the whole output. The answer has no
+/// permission decision, so Claude Code asks for permission as usual.
+namespace tourniquet
+
+/// Programs whose every use is a test or a build.
+priv const ALWAYS: str = "pytest tox nox jest vitest mocha ava playwright cypress tsc eslint biome ruff mypy pyright make gmake ninja ctest rspec phpunit pest gradlew mvnw msbuild xcodebuild shellcheck golangci-lint buildozer nosetests"
+/// Programs that are one with the right word behind them.
+priv const RUNNERS: str = "npm pnpm yarn bun deno npx bunx uv uvx poetry pipenv hatch pdm rye cargo go python python3 node mvn gradle dotnet swift mix bundle rake zig bazel sbt lein composer docker just task turbo nx flutter dart cmake blood stack cabal dune"
+priv const JOBS: str = "test tests build check lint clippy vet nextest bench verify package compile typecheck type-check ci e2e unit integration spec pytest unittest jest vitest mocha tsc eslint playwright cypress rspec turbo nx ruff mypy pyright tox nox phpunit assemble"
+
+fn listed(list: str, word: str) -> bool {
+    for w in std.text.split(list, " ") { if w.eq(word) { return true } }
+    false
+}
+
+priv fn base(word: str) -> str {
+    let i = word.rfind("/") ?? { return word.clone() }
+    word[i + 1..word.len()].clone()
+}
+
+/// Whether `words`, a simple command, is a test or a build.
+priv fn worth(words: Vec<str>) -> bool {
+    if words.len() == 0 { return false }
+    let name = base(words[0])
+    if listed(ALWAYS, name) { return true }
+    if !listed(RUNNERS, name) { return false }
+    // the first words that are no options: `npm run test:unit`, `python -m pytest`, `uv run pytest`
+    let looked = 0u64
+    for i in 1..words.len() {
+        let w = words[i]
+        if w.len() == 0 || w.byte(0) == 45 || w.eq("run") || w.eq("exec") || w.eq("x") || w.eq("compose") { continue }
+        let short = std.text.split(base(w), ":")[0]
+        if listed(JOBS, short) { return true }
+        looked = looked + 1
+        if looked == 2 { return false }
+    }
+    false
+}
+
+/// One simple command or the space between two, as it stands in the text.
+@derive(Copy)
+struct Piece { lo: u64, hi: u64, plain: bool }
+
+/// Cuts a shell line at `&&`, `||`, `;`, `|`, `&` and newlines that stand outside quotes. Nothing when it
+/// has something this doesn't read, such as `$(`, a here document, or a loop.
+priv fn pieces(s: [u8]) -> Option<Vec<Piece>> {
+    let out: Vec<Piece> = []
+    let from = 0u64
+    let i = 0u64
+    while i < s.len {
+        let b = s[i]
+        if b == 92 { i = i + 2; continue }
+        if b == 39 || b == 34 {
+            i = i + 1
+            while i < s.len && s[i] != b {
+                if b == 34 && s[i] == 96 { return .None }
+                i = if b == 34 && s[i] == 92 { i + 2 } else { i + 1 }
+            }
+            if i >= s.len { return .None }
+            i = i + 1
+            continue
+        }
+        if b == 96 || b == 40 || b == 41 || b == 123 || b == 125 { return .None }
+        if b == 60 && i + 1 < s.len && s[i + 1] == 60 { return .None }
+        if b == 38 && i > 0 && s[i - 1] == 62 { i = i + 1; continue }
+        if b == 38 && i + 1 < s.len && s[i + 1] == 62 { i = i + 2; continue }
+        if b == 59 || b == 124 || b == 38 || b == 10 {
+            let end = i
+            while i < s.len && (s[i] == 59 || s[i] == 124 || s[i] == 38 || s[i] == 10) { i = i + 1 }
+            out.push(Piece { lo: from, hi: end, plain: true })
+            out.push(Piece { lo: end, hi: i, plain: false })
+            from = i
+            continue
+        }
+        i = i + 1
+    }
+    out.push(Piece { lo: from, hi: s.len, plain: true })
+    .Some(out)
+}
+
+/// The words of a simple command and where each begins. Quotes stay on.
+priv fn split_words(s: [u8], p: Piece) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let i = p.lo
+    while i < p.hi {
+        if s[i] <= 32 { i = i + 1; continue }
+        let from = i
+        while i < p.hi && s[i] > 32 {
+            if s[i] == 92 { i = i + 2; continue }
+            if s[i] == 39 || s[i] == 34 { let q = s[i]; i = i + 1; while i < p.hi && s[i] != q { i = i + 1 } }
+            i = i + 1
+        }
+        out.push(Tile { lo: from, hi: if i > p.hi { p.hi } else { i } })
+    }
+    out
+}
+
+fn text(s: [u8], t: Tile) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s[t.lo..t.hi])
+    b.into_str_lossy()
+}
+
+/// `NAME=value` in front of a command.
+priv fn setting(w: str) -> bool {
+    let i = w.find("=") ?? { return false }
+    if i == 0 { return false }
+    for j in 0..i { let b = w.byte(j); if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (j > 0 && b >= 48 && b <= 57)) { return false } }
+    true
+}
+
+/// `line` with `tourniquet` in front of its tests and builds, or nothing when it has none.
+pub fn rewrite(line: str) -> Option<str> {
+    if line.contains("tourniquet") { return .None }
+    let bytes = std.bytes.of_str(line)
+    let s = bytes.view_of()
+    let cut = match pieces(s) { .Some(c) => c, .None => return .None }
+    let out = std.bytes.Bytes.new()
+    let any = false
+    let i = 0u64
+    while i < cut.len() {
+        let p = cut[i]
+        if !p.plain { out.push_bytes(s[p.lo..p.hi]); i = i + 1; continue }
+        let spans = split_words(s, p)
+        let first = 0u64
+        while first < spans.len() && setting(text(s, spans[first])) { first = first + 1 }
+        let words: Vec<str> = []
+        let sent = false
+        for j in first..spans.len() {
+            let w = text(s, spans[j])
+            if w.contains(">") || w.contains("<") { if !w.eq("2>&1") { sent = true } } else { words.push(w) }
+        }
+        // what stands behind it, up to the end of the pipe
+        let next = i + 1
+        let trims = true
+        while next + 1 < cut.len() && text(s, Tile { lo: cut[next].lo, hi: cut[next].hi }).eq("|") {
+            let after = split_words(s, cut[next + 1])
+            let name = if after.len() > 0 { text(s, after[0]) } else { "" }
+            if !(name.eq("tail") || name.eq("head") || name.eq("cat")) || after.len() > 3 { trims = false }
+            next = next + 2
+        }
+        let behind = i > 0 && text(s, Tile { lo: cut[i - 1].lo, hi: cut[i - 1].hi }).eq("|")
+        let alone = next < cut.len() && text(s, Tile { lo: cut[next].lo, hi: cut[next].hi }).eq("&")
+        if sent || !trims || behind || alone || !worth(words) { out.push_bytes(s[p.lo..p.hi]); i = i + 1; continue }
+        any = true
+        out.push_bytes(s[p.lo..spans[first].lo])
+        out.push_str("tourniquet ")
+        let end = spans[spans.len() - 1]
+        // `2>&1` and the tail have no use any more
+        if text(s, end).eq("2>&1") { end = spans[spans.len() - 2] }
+        out.push_bytes(s[spans[first].lo..end.hi])
+        if next < cut.len() { out.push_byte(32) }
+        i = next
+    }
+    if any { .Some(out.into_str_lossy()) } else { .None }
+}
+
+pub fn hook() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = std.sys.Stdio.read_all_bytes(1 << 24)?
+    let input = field(all.view_of(), "tool_input")
+    let line = text_of(field(input, "command"))
+    match rewrite(line) {
+        .None => {},
+        .Some(better) => {
+            // the answer replaces the whole input, so the other fields go back as they came
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":")
+            push_with(mut out, input, "command", better)
+            out.push_str("}}\n")
+            std.sys.Stdio.write_out(out)?
+        },
+    }
+}

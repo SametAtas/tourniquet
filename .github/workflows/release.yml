@@ -1,0 +1,69 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: linux-x64, target: x86_64-unknown-linux-musl, cpu: generic }
+          - { os: ubuntu-24.04-arm, name: linux-arm64, target: aarch64-unknown-linux-musl, cpu: "" }
+          - { os: macos-15, name: macos-arm64, target: macos-arm64, cpu: "" }
+          - { os: macos-15, name: macos-x64, target: macos-x64, cpu: generic }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          if command -v apt-get; then sudo apt-get update && sudo apt-get install -y musl-dev; fi
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        working-directory: src
+        env:
+          BLOOD_CPU: ${{ matrix.cpu }}
+        run: blood build --release --opt z --lto full --target ${{ matrix.target }} -o ../tourniquet-${{ matrix.name }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: tourniquet-${{ matrix.name }}
+          path: tourniquet-${{ matrix.name }}
+
+  try:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: linux-x64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+          - { os: macos-15, name: macos-arm64 }
+          - { os: macos-15-intel, name: macos-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: tourniquet-${{ matrix.name }}
+      - run: |
+          chmod +x tourniquet-${{ matrix.name }}
+          sh scripts/smoke.sh "$PWD/tourniquet-${{ matrix.name }}"
+
+  publish:
+    needs: try
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum tourniquet-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" tourniquet-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,7 @@
+/// `tourniquet`: runs a command and, if it fails, prints the lines that no good run had.
+Package {
+    name: "tourniquet"
+    src: "."
+    entry: "tourniquet.main"
+    ffi: Ffi {}
+}

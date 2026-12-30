@@ -1,0 +1,443 @@
+/// The fold. A kind is what a line looks like once every word with a digit in it is a `#`, and
+/// `#.#`, `#:#`, `#/#`, `#,#` and `#-#` chains are one `#`. That is the rule of the usual shell
+/// line, so the two can be compared byte for byte:
+///
+///     sed -E 's/[A-Za-z0-9_]*[0-9][A-Za-z0-9_]*/#/g; s|#([.:/,-]#)+|#|g' | sort | uniq -c | sort -n
+///
+/// Nothing is rewritten while counting. Each 64-byte block becomes four bitmasks (word, digit,
+/// newline, `#`), the masks give the edges of the text between the `#`s, and only that text is
+/// hashed. A kind keeps its count and the place it was first seen.
+namespace tourniquet
+
+/// One kind of line: its hash, how often it came, and the first line that had it.
+@derive(Copy)
+pub struct Kind {
+    hash: u64,
+    count: u64,
+    /// Byte offset of the first line, and its number (0-based, in the tile until merged).
+    at: u64,
+    line: u64,
+    /// Byte offset of the last line.
+    last: u64,
+}
+
+/// What one tile of the file folds to. `codes` counts three-digit words that stand alone, such as the
+/// 404 in `"GET /page#.html HTTP/#" 404 #`. The rule makes them `#` like any number, but a status that
+/// goes from 200 to 502 has to be reported. Each has the text before it as its group, kept in `last`.
+pub struct Part {
+    kinds: Vec<Kind>,
+    codes: Vec<Kind>,
+    lines: u64,
+}
+
+/// Open addressing, linear probing, at most half full. A slot with count 0 is empty.
+pub struct Table {
+    slots: Vec<Kind>,
+    used: u64,
+}
+
+priv const EMPTY: Kind = Kind { hash: 0, count: 0, at: 0, line: 0, last: 0 }
+/// A log is cut into about this many tiles. A tile is the unit of time.
+pub const TILES: u64 = 256
+
+priv const K0: u64 = 0x9e37_79b9_7f4a_7c15
+priv const K1: u64 = 0xd6e8_feb8_6659_fd93
+/// Where a line's hash starts. Not zero, or `#.` and `.` would hash alike.
+priv const SEED: u64 = 0xa076_1d64_78bd_642f
+
+pub fn Table.new(cap: u64) -> Table {
+    Table { slots: Vec.filled(cap, EMPTY), used: 0 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn fold_mul(a: u64, b: u64) -> u64 {
+    (a * b) ^ a.mul_hi(b)
+}
+
+/// Hashes `data[from..to]` into `h`, eight bytes a step.
+@inline(always) @overflow(wrap)
+priv fn hash_text(h: u64, data: [u8], from: u64, to: u64) -> u64 {
+    let n = to - from
+    if n <= 8 && from + 8 <= data.len {
+        if n == 0 { return fold_mul(h, K1) }
+        let word = std.bytes.load_u64_le(data, from) & (0xffff_ffff_ffff_ffffu64 >> (64 - 8 * n))
+        return fold_mul(h ^ word, K1 ^ n)
+    }
+    let x = h
+    let p = from
+    while to - p > 8 {
+        x = fold_mul(x ^ std.bytes.load_u64_le(data, p), K0)
+        p = p + 8
+    }
+    let left = to - p
+    let word = 0u64
+    if left > 0 {
+        if p + 8 <= data.len {
+            word = std.bytes.load_u64_le(data, p) & (0xffff_ffff_ffff_ffffu64 >> (64 - 8 * left))
+        } else {
+            for i in 0..left { word = word | (data[p + i].to_u64() << (8 * i)) }
+        }
+    }
+    fold_mul(x ^ word, K1 ^ (to - from))
+}
+
+/// Adds `n` lines of kind `hash`, first seen at `at` and last at `last`.
+@overflow(wrap)
+pub fn Table.add(mut t: Table, hash: u64, n: u64, at: u64, line: u64, last: u64) {
+    let mask = t.slots.len() - 1
+    let i = (hash >> 20) & mask
+    loop {
+        let s = t.slots[i]
+        if s.count == 0 {
+            t.slots[i] = Kind { hash, count: n, at, line, last }
+            t.used = t.used + 1
+            if t.used * 2 > mask { t.grow() }
+            return
+        }
+        if s.hash == hash {
+            t.slots[i].count = s.count + n
+            t.slots[i].last = last
+            return
+        }
+        i = (i + 1) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn Table.grow(mut t: Table) {
+    let old = t.slots.len()
+    let mask = old * 4 - 1
+    let slots: Vec<Kind> = Vec.filled(old * 4, EMPTY)
+    for i in 0..old {
+        let s = t.slots[i]
+        if s.count > 0 {
+            let j = (s.hash >> 20) & mask
+            while slots[j].count > 0 { j = (j + 1) & mask }
+            slots[j] = s
+        }
+    }
+    t.slots = move slots
+}
+
+/// The entry of kind `hash`, with count 0 when it isn't there.
+@overflow(wrap)
+pub fn Table.find(t: Table, hash: u64) -> Kind {
+    let mask = t.slots.len() - 1
+    let i = (hash >> 20) & mask
+    while t.slots[i].count > 0 {
+        if t.slots[i].hash == hash { return t.slots[i] }
+        i = (i + 1) & mask
+    }
+    EMPTY
+}
+
+pub fn Table.kinds(t: Table) -> Vec<Kind> {
+    let out: Vec<Kind> = Vec.with_capacity(t.used)
+    for i in 0..t.slots.len() {
+        let s = t.slots[i]
+        if s.count > 0 { out.push(s) }
+    }
+    out
+}
+
+/// `.` `:` `/` `,` `-`: the bytes that join two `#`s into one.
+@inline(always)
+priv fn glue(b: u8) -> bool {
+    b == 46 || b == 58 || b == 47 || b == 44 || b == 45
+}
+
+@inline(always)
+priv fn word_mask(v: simd<u8, 32>) -> u32 {
+    let letter = std.simd.u8x32.in_range(v | std.simd.u8x32.splat(32u8), 97u8, 122u8)
+    let digit = std.simd.u8x32.in_range(v, 48u8, 57u8)
+    (letter | digit | (v == std.simd.u8x32.splat(95u8))).bitmask()
+}
+
+@inline(always)
+priv fn pair(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
+
+/// Whether the word at `p` is exactly three digits, for one that runs over the end of a block.
+priv fn three_at(data: [u8], p: u64, hi: u64) -> bool {
+    if p + 3 > hi { return false }
+    for i in p..p + 3 { if data[i] < 48 || data[i] > 57 { return false } }
+    p + 3 == hi || !is_word(data[p + 3])
+}
+
+/// The three digits at `p` as a number if they stand alone, as in `" 404 `, `=502` or `(111:`, else 0.
+@overflow(wrap)
+priv fn code_at(data: [u8], p: u64, lo: u64, hi: u64) -> u64 {
+    if data[p] == 48 { return 0 }
+    let before = if p > lo { data[p - 1] } else { 32u8 }
+    // space ( " = :
+    if before != 32 && before != 40 && before != 34 && before != 61 && before != 58 { return 0 }
+    if p + 4 < hi && glue(data[p + 3]) && is_word(data[p + 4]) { return 0 }
+    (data[p] - 48).to_u64() * 100 + (data[p + 1] - 48).to_u64() * 10 + (data[p + 2] - 48).to_u64()
+}
+
+/// Folds `data[lo..hi]`, which starts at the start of a line and ends after a newline or at the
+/// end of the file.
+@overflow(wrap)
+pub fn fold_part(data: [u8], lo: u64, hi: u64) -> Part {
+    let table = Table.new(1024)
+    let codes = Table.new(1024)
+    let ones = 0xffff_ffff_ffff_ffffu64
+    let nl = std.simd.u8x32.splat(10u8)
+    let hash_byte = std.simd.u8x32.splat(35u8)
+    let colon = std.simd.u8x32.splat(58u8)
+
+    let lines = 0u64
+    let line_at = lo
+    let text_at = lo          // start of the text after the last `#`
+    let marks = 0u64          // `#`s so far on this line
+    let h = SEED
+    let word_at = lo          // start of the word that reaches this block
+    let in_mark = false       // a word with a digit runs on from the last block
+
+    let p = lo
+    while p < hi {
+        let a = std.simd.u8x32.splat(0u8)
+        let b = a
+        if p + 64 <= data.len {
+            a = std.simd.u8x32.load(data, p)
+            b = std.simd.u8x32.load(data, p + 32)
+        } else {
+            a = std.simd.u8x32.load_tail(data, p, 0u8)
+            if p + 32 < data.len { b = std.simd.u8x32.load_tail(data, p + 32, 0u8) }
+        }
+        let keep = if hi - p >= 64 { ones } else { ones >> (64 - (hi - p)) }
+        let w = pair(word_mask(a), word_mask(b)) & keep
+        let d = pair(std.simd.u8x32.in_range(a, 48u8, 57u8).bitmask(), std.simd.u8x32.in_range(b, 48u8, 57u8).bitmask()) & keep
+        let n = pair((a == nl).bitmask(), (b == nl).bitmask()) & keep
+        let s = pair((a == hash_byte).bitmask(), (b == hash_byte).bitmask()) & keep
+        let gap = w ^ ones
+        // the gaps that end a `#`: all but the `:` in 12:30, which one step can cross
+        let g = pair((std.simd.u8x32.in_range(a, 44u8, 47u8) | (a == colon)).bitmask(), (std.simd.u8x32.in_range(b, 44u8, 47u8) | (b == colon)).bitmask())
+        let stop = gap & ((g & (w << 1) & (d >> 1)) ^ ones)
+        let ev = d | n | s
+        if in_mark {
+            if stop == 0 { p = p + 64; continue }
+            let e = stop.trailing_zeros()
+            text_at = p + e
+            in_mark = false
+            ev = ev & (ones << e)
+        }
+        while ev != 0 {
+            let i = ev.trailing_zeros()
+            let bit = 1u64 << i
+            if n & bit != 0 {
+                h = hash_text(h, data, text_at, p + i)
+                table.add(h, 1, line_at, lines, line_at)
+                lines = lines + 1
+                line_at = p + i + 1
+                text_at = line_at
+                marks = 0
+                h = SEED
+                ev = ev & (ev - 1)
+                continue
+            }
+            let from = p + i
+            let is_word = d & bit != 0
+            if is_word {
+                let below = gap & (bit - 1)
+                from = if below != 0 { p + 64 - below.leading_zeros() } else { word_at }
+            }
+            if marks == 0 || from - text_at != 1 || !glue(data[text_at]) {
+                h = hash_text(h, data, text_at, from)
+                marks = marks + 1
+                // exactly three digits, and the word starts with them
+                if is_word && (if i <= 60 { (d >> i) & 15 == 7 && (w >> i) & 15 == 7 && from == p + i } else { from == p + i && three_at(data, from, hi) }) {
+                    let code = code_at(data, from, line_at, hi)
+                    if code != 0 { codes.add(fold_mul(h ^ code, K0), 1, line_at, lines, h) }
+                }
+            }
+            if is_word {
+                let above = stop & (ones << i)
+                if above == 0 { in_mark = true; break }
+                let e = above.trailing_zeros()
+                text_at = p + e
+                ev = ev & (ones << e)
+            } else {
+                text_at = from + 1
+                ev = ev & (ev - 1)
+            }
+        }
+        if gap != 0 { word_at = p + 64 - gap.leading_zeros() }
+        p = p + 64
+    }
+    if line_at < hi {
+        if in_mark { text_at = hi }
+        h = hash_text(h, data, text_at, hi)
+        table.add(h, 1, line_at, lines, line_at)
+        lines = lines + 1
+    }
+    Part { kinds: table.kinds(), codes: codes.kinds(), lines }
+}
+
+/// The end of the line that starts at `at`, newline not included.
+pub fn line_end(data: [u8], at: u64) -> u64 {
+    let p = at
+    while p < data.len && data[p] != 10 { p = p + 1 }
+    p
+}
+
+/// How many newlines are in `text`.
+@overflow(wrap)
+pub fn newlines(text: [u8]) -> u64 {
+    let nl = std.simd.u8x32.splat(10u8)
+    let n = 0u64
+    let p = 0u64
+    while p + 32 <= text.len {
+        n = n + (std.simd.u8x32.load(text, p) == nl).bitmask().popcount().to_u64()
+        p = p + 32
+    }
+    while p < text.len { if text[p] == 10 { n = n + 1 }; p = p + 1 }
+    n
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// Writes the kind of the line at `at`: the line with its `#`s.
+pub fn write_kind(mut out: std.bytes.Bytes, data: [u8], at: u64) {
+    let end = line_end(data, at)
+    let p = at
+    let text_at = at
+    let marks = 0u64
+    while p < end {
+        let from = p
+        let digit = false
+        if is_word(data[p]) {
+            while p < end && is_word(data[p]) {
+                if data[p] >= 48 && data[p] <= 57 { digit = true }
+                p = p + 1
+            }
+        } else {
+            digit = data[p] == 35
+            p = p + 1
+        }
+        if digit {
+            if marks == 0 || from - text_at != 1 || !glue(data[text_at]) {
+                out.push_bytes(data[text_at..from])
+                out.push_byte(35)
+                marks = marks + 1
+            }
+            text_at = p
+        }
+    }
+    out.push_bytes(data[text_at..end])
+}
+
+/// A tile of the file, whole lines only.
+@derive(Copy)
+pub struct Tile { lo: u64, hi: u64 }
+
+/// Cuts `data` into tiles of about `size` bytes that end on a newline.
+pub fn tiles(data: [u8], size: u64) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let lo = 0u64
+    while lo < data.len {
+        let hi = data.len
+        if data.len - lo > size {
+            hi = line_end(data, lo + size - 1)
+            if hi < data.len { hi = hi + 1 }
+        }
+        out.push(Tile { lo, hi })
+        lo = hi
+    }
+    out
+}
+
+/// One kind in one tile: how often it came, its first line there and that line's number, and the
+/// place of its last line there.
+@derive(Copy)
+pub struct Hit { kind: u32, tile: u32, count: u64, at: u64, line: u64, last: u64 }
+
+/// A whole log, folded: its kinds, and when each of them came. `kinds[real..]` are not kinds but the
+/// codes worth watching, and are counted in the same way.
+pub struct Log {
+    kinds: Vec<Kind>,
+    real: u64,
+    /// Every three-digit word that stood alone, its group in `last`.
+    codes: Vec<Kind>,
+    lines: u64,
+    cuts: Vec<Tile>,
+    /// Lines per tile.
+    sizes: Vec<u64>,
+    /// Sorted by kind, then tile.
+    hits: Vec<Hit>,
+}
+
+/// A number counts as a code if only a few different numbers come after the same text.
+pub const CODES_MOST: u64 = 12
+/// And when it came at least this often for each of them.
+pub const CODES_EACH: u64 = 20
+
+/// The codes in `all` whose group has a few of them, each many times.
+pub fn real_codes(all: Vec<Kind>) -> Vec<Kind> {
+    let rows = all.clone()
+    rows.sort_by() { a, b => if a.last != b.last { a.last.cmp(b.last) } else { a.line.cmp(b.line) } }
+    let out: Vec<Kind> = []
+    let from = 0u64
+    let total = 0u64
+    for i in 0..rows.len() + 1 {
+        if i == rows.len() || rows[i].last != rows[from].last {
+            let n = i - from
+            if n >= 2 && n <= CODES_MOST && total >= n * CODES_EACH { for j in from..i { out.push(rows[j]) } }
+            from = i
+            total = 0
+        }
+        if i < rows.len() { total = total + rows[i].count }
+    }
+    out.sort_by() { a, b => a.line.cmp(b.line) }
+    out
+}
+
+/// Folds the whole of `data` on every core. Lines are numbered from 1.
+pub fn fold(data: [u8]) -> Log needs { std.tasks.Tasks } {
+    let size = data.len / TILES + 1
+    if size < 4096 { size = 4096 }
+    let cuts = tiles(data, size)
+    let parts = std.tasks.par_map_dynamic(cuts.view_of(), 1) { t: Tile => fold_part(data, t.lo, t.hi) }
+    let all = Table.new(1024)
+    let codes = Table.new(1024)
+    let lines = 0u64
+    let sizes: Vec<u64> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        for j in 0..parts[i].kinds.len() {
+            let k = parts[i].kinds[j]
+            all.add(k.hash, k.count, k.at, lines + k.line + 1, k.last)
+        }
+        for j in 0..parts[i].codes.len() {
+            let k = parts[i].codes[j]
+            codes.add(k.hash, k.count, k.at, lines + k.line + 1, k.last)
+        }
+        lines = lines + parts[i].lines
+        sizes.push(parts[i].lines)
+    }
+    let kinds = all.kinds()
+    kinds.sort_by() { a, b => a.line.cmp(b.line) }
+    let real = kinds.len()
+    let raw = codes.kinds()
+    let few = real_codes(raw)
+    for i in 0..few.len() { kinds.push(few[i]) }
+    // each kind's place in `kinds`
+    let place = Table.new(all.slots.len())
+    for i in 0..kinds.len() { place.add(kinds[i].hash, 1, i, 0, 0) }
+    let hits: Vec<Hit> = []
+    let before = 1u64
+    for i in 0..parts.len() {
+        for j in 0..parts[i].kinds.len() {
+            let k = parts[i].kinds[j]
+            hits.push(Hit { kind: place.find(k.hash).at.to_u32(), tile: i.to_u32(), count: k.count, at: k.at, line: before + k.line, last: k.last })
+        }
+        for j in 0..parts[i].codes.len() {
+            let k = parts[i].codes[j]
+            let p = place.find(k.hash)
+            if p.count > 0 { hits.push(Hit { kind: p.at.to_u32(), tile: i.to_u32(), count: k.count, at: k.at, line: before + k.line, last: k.at }) }
+        }
+        before = before + parts[i].lines
+    }
+    hits.sort_by() { a, b => if a.kind != b.kind { a.kind.cmp(b.kind) } else { a.tile.cmp(b.tile) } }
+    Log { kinds, real, codes: raw, lines, cuts, sizes, hits }
+}

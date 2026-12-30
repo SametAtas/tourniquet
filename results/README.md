@@ -59,4 +59,4 @@ The log is 2,277,205,372 bytes of nginx debug output with 31,218,175 lines. The 
 | `sed \| sort \| uniq -c \| sort -n`, median of 3 runs | 76.4 |
 | `sed` and `awk` on four cores | 17.9 |
 
-All of them give the same counts. [`speed/race.sh`](speed/race.sh) repeats the test.
+All of them give the same counts. The times vary between runs: in a second test on the same machine, the median of 10 runs of `tourniquet debug.log` was 0.88 seconds. [`speed/race.sh`](speed/race.sh) repeats the test.

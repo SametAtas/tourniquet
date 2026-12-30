@@ -99,7 +99,7 @@ The scripts and the result of each case, including the missed ones, are in [`res
 
 ![Report on a log of 31 million lines](img/checkout.png)
 
-The report took 0.73 seconds on a 4-core machine with the file in memory. Counting the same lines with `sed | sort | uniq -c` took 76 seconds, and 18 seconds with a version that uses all four cores. The counts are identical.
+The report takes about 1 second on a 4-core machine with the file in memory. Counting the same lines with `sed | sort | uniq -c` took 76 seconds, and 18 seconds with a version that uses all four cores. The counts are identical.
 
 `tourniquet -f app.log` follows the log of a running server. It reports new kinds of lines, lines that come far more often than before, and lines that stop:
 

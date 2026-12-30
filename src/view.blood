@@ -1,0 +1,339 @@
+/// What `tourniquet` prints. First the incidents, strongest first, each with its lines in the order
+/// they came. Then the rare lines that belong to no incident. Every line is shown as it stands in the
+/// log, with its number, so it can be found again.
+namespace tourniquet
+
+/// How a report is written.
+@derive(Copy)
+pub struct Style {
+    /// At most this many log lines.
+    room: u64,
+    /// Colours and the small chart, for a terminal.
+    color: bool,
+}
+
+/// `n` with commas: 31218175 is 31,218,175.
+pub fn commas(n: u64) -> str {
+    let digits = "${n}"
+    let out = std.bytes.Bytes.new()
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push_byte(44) }
+        out.push_byte(digits.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+pub fn plural(n: u64, one: str) -> str {
+    if n == 1 { "1 ${one}" } else { "${commas(n)} ${one}s" }
+}
+
+/// `text` in an ANSI colour, or as it is.
+pub fn paint(mut out: std.bytes.Bytes, color: bool, code: str, text: str) {
+    if color { out.push_str("\x1b[${code}m${text}\x1b[0m") } else { out.push_str(text) }
+}
+
+/// The line at `at`, cut at `most` bytes. Control bytes become spaces, so that a log can't move the
+/// cursor or hide text.
+pub fn write_line(mut out: std.bytes.Bytes, data: [u8], at: u64, most: u64) {
+    let end = line_end(data, at)
+    let cut = if end - at > most { at + most } else { end }
+    while cut < end && cut > at && data[cut] & 0xc0 == 0x80 { cut = cut - 1 }
+    for i in at..cut { out.push_byte(if data[i] < 32 || data[i] == 127 { 32u8 } else { data[i] }) }
+    if cut < end { out.push_str(" ... ${commas(end - cut)} more bytes") }
+}
+
+priv const LINE_MOST: u64 = 400
+/// One incident never takes more lines than this.
+priv const STORY_MOST: u64 = 40
+/// Beside an incident, at most this many other rare lines.
+priv const REST_MOST: u64 = 12
+
+/// The number of the line at `at`, which is inside tile `tile`.
+pub fn line_number(data: [u8], log: Log, tile: u64, at: u64) -> u64 {
+    let n = 1u64
+    for i in 0..tile { n = n + log.sizes[i] }
+    n + newlines(data[log.cuts[tile].lo..at])
+}
+
+/// The tile that holds the line at `at`.
+priv fn tile_of(log: Log, at: u64) -> u64 {
+    let i = 0u64
+    while i + 1 < log.cuts.len() && log.cuts[i].hi <= at { i = i + 1 }
+    i
+}
+
+/// Eight heights and the ground, for the small charts.
+pub fn bar(mut out: std.bytes.Bytes, share: f64) {
+    let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let i = (share * 7.0 + 0.999).to_u64()
+    out.push_str(bars[if i > 7 { 7u64 } else { i }])
+}
+
+/// When kind `kind` came, over the whole log, in `cells` bars.
+priv fn write_chart(mut out: std.bytes.Bytes, log: Log, kind: u64, cells: u64) {
+    let tiles = log.cuts.len()
+    let sums: Vec<u64> = Vec.filled(cells, 0u64)
+    for i in 0..log.hits.len() {
+        let h = log.hits[i]
+        if h.kind.to_u64() == kind { let c = h.tile.to_u64() * cells / tiles; sums[c] = sums[c] + h.count }
+    }
+    let top = 1u64
+    for i in 0..cells { if sums[i] > top { top = sums[i] } }
+    for i in 0..cells { bar(mut out, sums[i].to_f64() / top.to_f64()) }
+}
+
+/// How many times, beside a line: `x527, usually 59`. A line that came once and is no surprise in
+/// number needs no note.
+priv fn note(o: Odd, whole: u64) -> str {
+    let usual = (o.want + 0.5).to_u64()
+    match o.why {
+        .Quiet => "x${commas(o.got)}, usually ${commas(usual)}",
+        .New => if o.got > 1 { "x${commas(o.got)}" } else { "" },
+        .Burst => if o.got == whole { if o.got > 1 { "x${commas(o.got)}" } else { "" } } else { "x${commas(o.got)}, usually ${commas(usual)}" },
+    }
+}
+
+/// `line` with every long run of `=`, `-`, `_`, `*`, `~`, `.` or of spaces between words cut to three.
+/// Test tools print those to fill the width of a terminal.
+pub fn squeeze(line: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(line.len)
+    let start = true
+    let i = 0u64
+    while i < line.len {
+        let b = line[i]
+        let j = i
+        while j < line.len && line[j] == b { j = j + 1 }
+        let filler = (b == 32 && !start) || b == 61 || b == 45 || b == 95 || b == 42 || b == 126 || b == 46
+        let n = if filler && j - i > 8 { 3u64 } else { j - i }
+        for _ in 0..n { out.push_byte(b) }
+        if b != 32 { start = false }
+        i = j
+    }
+    out
+}
+
+/// A line of the report before it is laid out. A `hot` one is where a tool names the problem.
+struct Row { line: u64, note: str, at: u64, hot: bool = false }
+
+fn write_rows(mut out: std.bytes.Bytes, data: [u8], rows: Vec<Row>, color: bool) {
+    let wide = 0u64
+    let side = 0u64
+    for i in 0..rows.len() {
+        let w = commas(rows[i].line).len()
+        if w > wide { wide = w }
+        if rows[i].note.len() > side { side = rows[i].note.len() }
+    }
+    for i in 0..rows.len() {
+        let n = commas(rows[i].line)
+        for _ in n.len()..wide + 2 { out.push_byte(32) }
+        paint(mut out, color, "2", n)
+        out.push_str("  ")
+        if side > 0 {
+            paint(mut out, color, "33", rows[i].note)
+            for _ in rows[i].note.len()..side + 2 { out.push_byte(32) }
+        }
+        let short = squeeze(data[rows[i].at..line_end(data, rows[i].at)])
+        if color && rows[i].hot { out.push_str("\x1b[31m") }
+        write_line(mut out, short.view_of(), 0, LINE_MOST)
+        if color && rows[i].hot { out.push_str("\x1b[0m") }
+        out.push_byte(10)
+    }
+}
+
+/// The first and last line of an incident.
+priv fn span(data: [u8], log: Log, it: Incident) -> Tile {
+    let lo = std.u64.MAX
+    let last = 0u64
+    let tile = it.to - 1
+    for i in 0..it.odds.len() {
+        let o = it.odds[i]
+        if o.why is Why.Quiet { continue }
+        if o.line < lo { lo = o.line }
+        for j in 0..log.hits.len() {
+            let h = log.hits[j]
+            if h.kind.to_u64() == o.kind && h.tile.to_u64() < it.to && h.last >= last { last = h.last; tile = h.tile.to_u64() }
+        }
+    }
+    if lo == std.u64.MAX {
+        // only silences: the stretch itself
+        return Tile { lo: line_number(data, log, it.from, log.cuts[it.from].lo), hi: line_number(data, log, tile, log.cuts[tile].hi) - 1 }
+    }
+    Tile { lo, hi: line_number(data, log, tile, last) }
+}
+
+/// The `n` strongest kinds of an incident, in the order they came.
+priv fn story(data: [u8], log: Log, it: Incident, n: u64) -> Vec<Row> {
+    let odds = it.odds.clone()
+    odds.sort_by() { a, b => if a.score != b.score { b.score.cmp(a.score) } else { a.line.cmp(b.line) } }
+    let rows: Vec<Row> = []
+    for i in 0..odds.len() {
+        if rows.len() == n { break }
+        // a code and the kind it stands in can point at the same line
+        let twice = false
+        for j in 0..rows.len() { if rows[j].line == odds[i].line { twice = true } }
+        if twice { continue }
+        let line = if odds[i].why is Why.Quiet { line_number(data, log, tile_of(log, odds[i].at), odds[i].at) } else { odds[i].line }
+        rows.push(Row { line, note: note(odds[i], log.kinds[odds[i].kind].count), at: odds[i].at })
+    }
+    rows.sort_by() { a, b => a.line.cmp(b.line) }
+    rows
+}
+
+/// The rarest of the kinds in `left`, whole levels of rarity at a time, as long as they fit in `room`
+/// lines, in the order they came. The last lines win when one level is too big.
+priv fn rarest(log: Log, left: Vec<u64>, room: u64) -> Vec<Row> {
+    let by_count = left.clone()
+    by_count.sort_by() { a, b => log.kinds[a].count.cmp(log.kinds[b].count) }
+    let take = 0u64
+    while take < by_count.len() {
+        let end = take
+        while end < by_count.len() && log.kinds[by_count[end]].count == log.kinds[by_count[take]].count { end = end + 1 }
+        if end > room { if take == 0 { take = end }; break }
+        // past a screenful of rare lines, a kind that came more than ten times is not rare
+        if take >= 10 && log.kinds[by_count[take]].count > 10 { break }
+        take = end
+    }
+    let rows: Vec<Row> = []
+    for i in 0..take {
+        let k = log.kinds[by_count[i]]
+        let twice = false
+        for j in 0..rows.len() { if rows[j].line == k.line { twice = true } }
+        if twice { continue }
+        rows.push(Row { line: k.line, note: if k.count > 1 { "x${commas(k.count)}" } else { "" }, at: k.at })
+    }
+    rows.sort_by() { a, b => a.line.cmp(b.line) }
+    if rows.len() > room { rows = rows.slice(rows.len() - room, rows.len()) }
+    rows
+}
+
+/// The report on one log.
+pub fn write_report(mut out: std.bytes.Bytes, data: [u8], log: Log, style: Style) needs { std.tasks.Tasks } {
+    let tiles = log.cuts.len()
+    let loose: Vec<Odd> = []
+    let found = incidents(odds(log), tiles, mut loose)
+    beside(log, mut found)
+    out.push_str("${plural(log.lines, "line")}, ${plural(log.real, "kind")}, ${plural(found.len(), "incident")}\n")
+
+    // lines for each incident: one each in turn, strongest first
+    let shown: Vec<u64> = Vec.filled(found.len(), 0u64)
+    let left = style.room
+    let more = true
+    while more && left > 0 {
+        more = false
+        for i in 0..found.len() {
+            if left > 0 && shown[i] < found[i].odds.len() && shown[i] < STORY_MOST { shown[i] = shown[i] + 1; left = left - 1; more = true }
+        }
+    }
+    let used: Vec<bool> = Vec.filled(log.kinds.len(), false)
+    for i in 0..found.len() {
+        for j in 0..found[i].odds.len() { used[found[i].odds[j].kind] = true }
+        if shown[i] == 0 { continue }
+        let s = span(data, log, found[i])
+        out.push_byte(10)
+        paint(mut out, style.color, "1;31", "incident ${i + 1}")
+        out.push_str(if s.hi > s.lo { "  lines ${commas(s.lo)} to ${commas(s.hi)}, " } else { "  line ${commas(s.lo)}, " })
+        out.push_str("${s.lo * 100 / log.lines}% of the way in\n")
+        if style.color {
+            let top = 0u64
+            for j in 0..found[i].odds.len() { if found[i].odds[j].score > found[i].odds[top].score { top = j } }
+            out.push_str("  \x1b[31m")
+            write_chart(mut out, log, found[i].odds[top].kind, 64)
+            out.push_str("\x1b[0m\n")
+        }
+        write_rows(mut out, data, story(data, log, found[i], shown[i]), style.color)
+        if shown[i] < found[i].odds.len() { out.push_str("  and ${plural(found[i].odds.len() - shown[i], "more kind")} at the same time\n") }
+    }
+
+    // the rare kinds that belong to no incident; a big log's first moments are only counted
+    let rim = if tiles >= 64 { log.sizes[0] + log.sizes[1] } else { 0u64 }
+    let rest: Vec<u64> = []
+    let start = 0u64
+    for i in 0..log.kinds.len() {
+        if used[i] { continue }
+        if log.kinds[i].line <= rim { if log.kinds[i].count == 1 { start = start + 1 }; continue }
+        rest.push(i)
+    }
+    let most = if found.len() > 0 && left > REST_MOST { REST_MOST } else { left }
+    let rows = rarest(log, rest, most)
+    if rows.len() > 0 {
+        out.push_byte(10)
+        paint(mut out, style.color, "1", "other rare lines")
+        out.push_byte(10)
+        write_rows(mut out, data, rows, style.color)
+    }
+    if start > 0 { out.push_str("\n${plural(start, "line")} that came once at the very start ${if start == 1 { "is" } else { "are" }} not shown\n") }
+}
+
+struct Counted { count: u64, text: std.bytes.Bytes }
+
+/// `--counts`: what `sort | uniq -c | sort -n` prints for the same kinds, byte for byte.
+pub fn write_counts(mut out: std.bytes.Bytes, data: [u8], log: Log) {
+    let rows: Vec<Counted> = []
+    for i in 0..log.real {
+        let text = std.bytes.Bytes.new()
+        write_kind(mut text, data, log.kinds[i].at)
+        rows.push(Counted { count: log.kinds[i].count, text: move text })
+    }
+    rows.sort_by() { a, b =>
+        if a.count != b.count { a.count.cmp(b.count) } else { a.text.view_of().cmp(b.text.view_of()) }
+    }
+    for i in 0..rows.len() {
+        let n = "${rows[i].count}"
+        for _ in n.len()..7 { out.push_byte(32) }
+        out.push_str(n)
+        out.push_byte(32)
+        out.push_bytes(rows[i].text.view_of())
+        out.push_byte(10)
+    }
+}
+
+/// Lines `from` to `from + n` of the log, with their numbers.
+pub fn write_lines(mut out: std.bytes.Bytes, data: [u8], line: u64, n: u64, color: bool) needs { std.tasks.Tasks } {
+    let from = if line > n / 2 { line - n / 2 } else { 1u64 }
+    let cuts = tiles(data, 1 << 23)
+    let counts = std.tasks.par_map_dynamic(cuts.view_of(), 1) { t: Tile => newlines(data[t.lo..t.hi]) }
+    let at = 0u64
+    let number = 1u64
+    for i in 0..cuts.len() {
+        if number + counts[i] > from || i + 1 == cuts.len() { at = cuts[i].lo; break }
+        number = number + counts[i]
+    }
+    while number < from && at < data.len { at = line_end(data, at) + 1; number = number + 1 }
+    if at >= data.len { out.push_str("the log has only ${plural(number - 1, "line")}\n"); return }
+    let rows: Vec<Row> = []
+    while rows.len() < n && at < data.len {
+        rows.push(Row { line: number, note: if number == line { ">" } else { "" }, at })
+        at = line_end(data, at) + 1
+        number = number + 1
+    }
+    write_rows(mut out, data, rows, color)
+}
+
+/// Every line of the same kind as line `line`: how many, when, and `n` of them spread over the log.
+pub fn write_same(mut out: std.bytes.Bytes, data: [u8], line: u64, n: u64, color: bool) needs { std.tasks.Tasks } {
+    let log = fold(data)
+    if line == 0 || line > log.lines { out.push_str("the log has only ${plural(log.lines, "line")}\n"); return }
+    let tile = 0u64
+    let before = 0u64
+    while before + log.sizes[tile] < line { before = before + log.sizes[tile]; tile = tile + 1 }
+    let at = log.cuts[tile].lo
+    for _ in before + 1..line { at = line_end(data, at) + 1 }
+    let end = line_end(data, at)
+    let hash = fold_part(data, at, if end < data.len { end + 1 } else { end }).kinds[0].hash
+    let kind = 0u64
+    while log.kinds[kind].hash != hash { kind = kind + 1 }
+    let hits: Vec<Hit> = []
+    for i in 0..log.hits.len() { if log.hits[i].kind.to_u64() == kind { hits.push(log.hits[i]) } }
+    out.push_str("${plural(log.kinds[kind].count, "line")} like this one, of ${commas(log.lines)}\n")
+    if color { out.push_str("  \x1b[31m"); write_chart(mut out, log, kind, 64); out.push_str("\x1b[0m\n") }
+    let rows: Vec<Row> = []
+    let step = if hits.len() > n { hits.len().to_f64() / n.to_f64() } else { 1.0 }
+    let pick = 0.0f64
+    while pick.to_u64() < hits.len() {
+        let h = hits[pick.to_u64()]
+        rows.push(Row { line: h.line, note: "x${commas(h.count)}", at: h.at })
+        pick = pick + step
+    }
+    out.push_str("the first of each stretch, and how many came in it:\n")
+    write_rows(mut out, data, rows, color)
+}

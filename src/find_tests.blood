@@ -1,0 +1,118 @@
+/// The incidents: a burst, a silence, a code that changes, a cluster of strange lines, and a calm log
+/// that has none.
+namespace tourniquet
+
+/// 20,000 lines of steady traffic, four kinds one after another. `odd` may put a line in place of the
+/// usual one.
+priv fn log_with(odd: u64 -> Option<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..20000 {
+        match odd(i) {
+            .Some(s) => out.push_str(s),
+            .None => match i % 4 {
+                0 => out.push_str("GET /page${i}.html HTTP/1.1\" 200 ${i}"),
+                1 => out.push_str("worker ${i % 7} done in ${i} ms"),
+                2 => out.push_str("cache hit for key ${i}"),
+                _ => out.push_str("heartbeat ${i}"),
+            },
+        }
+        out.push_byte(10)
+    }
+    out
+}
+
+priv fn found(data: [u8]) -> Vec<Incident> needs { std.tasks.Tasks } {
+    let log = fold(data)
+    let loose: Vec<Odd> = []
+    incidents(odds(log), log.cuts.len(), mut loose)
+}
+
+test "a calm log has no incident" {
+    let log = log_with() { _ => Option<str>.None }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { assert found(log.view_of()).len() == 0 }
+}
+
+test "a burst of errors is one incident, in the right place" {
+    let log = log_with() { i => if i >= 9000 && i < 9400 && i % 2 == 0 { Option.Some("error: disk ${i} is full") } else { Option<str>.None } }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let it = found(log.view_of())
+        assert it.len() == 1
+        assert it[0].odds[0].line == 9001 && it[0].odds[0].got == 200
+    }
+}
+
+test "a kind that stops is one incident" {
+    let log = log_with() { i => if i >= 12000 && i % 4 == 3 { Option.Some("cache hit for key ${i}") } else { Option<str>.None } }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let it = found(log.view_of())
+        assert it.len() == 1
+        assert it[0].odds[0].why is Why.Quiet && it[0].odds[0].line <= 12000
+    }
+}
+
+test "a status that changes is an incident although the kind stays the same" {
+    let log = log_with() { i => if i >= 5000 && i < 5200 && i % 4 == 0 { Option.Some("GET /page${i}.html HTTP/1.1\" 502 ${i}") } else { Option<str>.None } }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let it = found(log.view_of())
+        assert it.len() == 1
+        assert it[0].odds[0].line == 5001 && it[0].odds[0].got == 50
+    }
+}
+
+test "a few strange lines close together are one incident, in the order they came" {
+    let log = log_with() { i => match i {
+        14000 => Option.Some("checkout begins"),
+        14010 => Option.Some("payment service refused the call"),
+        14020 => Option.Some("checkout failed"),
+        14030 => Option.Some("cart given back"),
+        _ => Option<str>.None,
+    } }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let it = found(log.view_of())
+        assert it.len() == 1 && it[0].odds.len() == 4
+        let out = std.bytes.Bytes.new()
+        write_report(mut out, log.view_of(), fold(log.view_of()), Style { room: 60, color: false })
+        let text = out.into_str_lossy()
+        assert text.contains(" 1 incident\n")
+        assert text.contains("incident 1  lines 14,001 to 14,031, 70% of the way in\n  14,001  checkout begins\n  14,011  payment service refused the call\n")
+    }
+}
+
+test "two logs: what is new, what is more, what is gone" {
+    let good = log_with() { _ => Option<str>.None }
+    let bad = log_with() { i =>
+        if i % 40 == 3 { Option.Some("lost connection ${i}") }
+        else if i % 8 == 0 { Option.Some("GET /page${i}.html HTTP/1.1\" 500 ${i}") }
+        else if i % 4 == 2 { Option.Some("worker ${i} done in ${i} ms") }
+        else { Option<str>.None }
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out = std.bytes.Bytes.new()
+        let known = Memory.new()
+        known.learn(good.view_of(), fold(good.view_of()))
+        write_diff(mut out, known, good.view_of(), fold(good.view_of()), bad.view_of(), fold(bad.view_of()), Style { room: 60, color: false })
+        let text = out.into_str_lossy()
+        assert text.contains(" 2 new against the good log,")
+        assert text.contains("lost connection 3\n") && text.contains("\" 500 0\n")
+        assert text.contains("x0, usually 5,000  cache hit for key 2\n")
+    }
+}
+
+test "what came once right before a burst is shown with it, with its own line number" {
+    let log = log_with() { i =>
+        if i == 100 || i == 8998 { Option.Some("release ${i} rolled out") }
+        else if i >= 9000 && i < 9800 && i % 2 == 0 { Option.Some("error: disk ${i} is full") }
+        else { Option<str>.None }
+    }
+    // tiles of a log this small hold few lines, so make the log longer
+    let long = std.bytes.Bytes.new()
+    for _ in 0u64..4 { long.push_bytes(log_with() { _ => Option<str>.None }.view_of()) }
+    long.push_bytes(log.view_of())
+    for _ in 0u64..4 { long.push_bytes(log_with() { _ => Option<str>.None }.view_of()) }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out = std.bytes.Bytes.new()
+        write_report(mut out, long.view_of(), fold(long.view_of()), Style { room: 60, color: false })
+        let text = out.into_str_lossy()
+        assert text.contains("  88,999        release 8998 rolled out\n  89,001  x400  error: disk 9000 is full\n")
+    }
+}

@@ -1,0 +1,315 @@
+/// Finds the odd parts of a log. For each kind of line, every stretch of the log is tested: did the kind
+/// come more often there than elsewhere, or less often? The test is the scan statistic, a
+/// likelihood ratio in nats: how much better the counts fit two rates than one. A kind that is uneven
+/// everywhere has its score divided by how uneven it is. Kinds that came in one place and nowhere else
+/// are scored together in the same way, as one kind. There is no word list and no setting per kind.
+///
+/// Odd kinds whose stretches overlap are one incident. Inside an incident the kinds are put in the
+/// order they first came, because the cause is usually logged before the damage.
+namespace tourniquet
+
+/// Why a kind is odd.
+@derive(Copy)
+pub enum Why { Burst, Quiet, New }
+
+/// One kind that is odd between two tiles.
+@derive(Copy)
+pub struct Odd {
+    kind: u64,
+    from: u64,
+    to: u64,
+    /// Lines that came in the stretch, and lines a steady rate would have given.
+    got: u64,
+    want: f64,
+    score: f64,
+    why: Why,
+    /// The first line in the stretch: its number and its place. For a quiet kind, `at` is the last line
+    /// before the silence, and `line` the number of one a little earlier.
+    line: u64,
+    at: u64,
+}
+
+pub struct Incident {
+    from: u64,
+    to: u64,
+    score: f64,
+    odds: Vec<Odd>,
+}
+
+/// More than this many times the usual rate is a burst.
+const BURST: f64 = 3.0
+/// Under one part in this many of the usual rate is quiet, when at least `QUIET_MIN` were due.
+const QUIET: f64 = 6.0
+const QUIET_MIN: f64 = 20.0
+/// An odd kind needs this much evidence. A big log takes about ten million tests, and e to the 16 is
+/// close to that, so chance alone should pass about once per log at most.
+pub const EVIDENCE: f64 = 16.0
+/// All the strange lines together are one stream, so only about 30,000 tests are made there.
+priv const STRANGE: f64 = 10.8
+/// A kind that also comes elsewhere in the log needs more, because ordinary traffic is uneven too.
+const COMMON: f64 = 28.0
+/// One kind can have this many separate bursts.
+const BURSTS: u64 = 4
+
+/// The scan statistic: `c` of `all` lines in a stretch where `e` were due.
+fn ratio(c: f64, all: f64, e: f64) -> f64 {
+    let x = if c > 0.0 { c * std.f64.ln(c / e) } else { 0.0 }
+    let rest = all - c
+    if rest > 0.0 { x + rest * std.f64.ln(rest / (all - e)) } else { x }
+}
+
+/// How uneven a kind is outside a stretch: 1 is what chance alone gives.
+priv fn bumps(hits: [Hit], sums: [f64], from: u64, to: u64) -> f64 {
+    let tiles = sums.len() - 1
+    let lines = sums[tiles] - (sums[to] - sums[from])
+    let all = 0.0f64
+    for i in 0..hits.len() {
+        let t = hits[i].tile.to_u64()
+        if t < from || t >= to { all = all + hits[i].count.to_f64() }
+    }
+    if all <= 0.0 || lines <= 0.0 { return 1.0 }
+    // sum of (count - due)^2 / due, where tiles without the kind add their due
+    let sum = 0.0f64
+    let n = 0.0f64
+    let due_seen = 0.0f64
+    for i in 0..hits.len() {
+        let t = hits[i].tile.to_u64()
+        if t >= from && t < to { continue }
+        let due = all * (sums[t + 1] - sums[t]) / lines
+        let gap = hits[i].count.to_f64() - due
+        if due > 0.0 { sum = sum + gap * gap / due }
+        due_seen = due_seen + due
+    }
+    n = (tiles - (to - from)).to_f64()
+    let b = (sum + all - due_seen) / (if n > 1.0 { n - 1.0 } else { 1.0 })
+    if b > 1.0 { b } else { 1.0 }
+}
+
+/// Whether tile `h` is still part of burst `o`: the kind came there far more often than it does outside.
+priv fn joins(h: Hit, o: Odd, all: f64, sums: [f64]) -> bool {
+    let t = h.tile.to_u64()
+    let outside = (all - o.got.to_f64()) / (sums[sums.len() - 1] - (sums[o.to] - sums[o.from]))
+    h.count.to_f64() >= BURST * outside * (sums[t + 1] - sums[t])
+}
+
+/// The bursts of one kind, best first. `hits` are its tiles in order, `sums[i]` the lines of the log
+/// before tile `i`.
+priv fn bursts(kind: u64, why: Why, hits: [Hit], sums: [f64], mut out: Vec<Odd>) {
+    let used: Vec<bool> = Vec.filled(hits.len(), false)
+    let lines = sums[sums.len() - 1]
+    for _ in 0..BURSTS {
+        let all = 0.0f64
+        for i in 0..hits.len() { if !used[i] { all = all + hits[i].count.to_f64() } }
+        let best = Odd { kind, from: 0, to: 0, got: 0, want: 0.0, score: 0.0, why, line: 0, at: 0 }
+        let a = 0u64
+        let b = 0u64
+        for i in 0..hits.len() {
+            if used[i] { continue }
+            let got = 0u64
+            let lo = sums[hits[i].tile.to_u64()]
+            for j in i..hits.len() {
+                if used[j] { break }
+                got = got + hits[j].count
+                let share = (sums[hits[j].tile.to_u64() + 1] - lo) / lines
+                if share > 0.6 { break }
+                let c = got.to_f64()
+                let e = all * share
+                if c < BURST * e { continue }
+                let s = ratio(c, all, e)
+                if s > best.score {
+                    best = Odd { kind, from: hits[i].tile.to_u64(), to: hits[j].tile.to_u64() + 1, got, want: e, score: s, why, line: hits[i].line, at: hits[i].at }
+                    a = i
+                    b = j + 1
+                }
+            }
+        }
+        if best.score < (if why is Why.New { STRANGE } else { EVIDENCE }) { return }
+        // the tiles beside it that are only partly in the burst belong to it too
+        while a > 0 && !used[a - 1] && hits[a - 1].tile.to_u64() + 1 == best.from && joins(hits[a - 1], best, all, sums) {
+            a = a - 1
+            best = Odd { kind, from: best.from - 1, to: best.to, got: best.got + hits[a].count, want: best.want, score: best.score, why, line: hits[a].line, at: hits[a].at }
+        }
+        while b < hits.len() && !used[b] && hits[b].tile.to_u64() == best.to && joins(hits[b], best, all, sums) {
+            best.to = best.to + 1
+            best.got = best.got + hits[b].count
+            b = b + 1
+        }
+        best.want = all * (sums[best.to] - sums[best.from]) / lines
+        best.score = best.score / bumps(hits, sums, best.from, best.to)
+        let bar = if why is Why.New { STRANGE } else if best.got.to_f64() >= all { EVIDENCE } else { COMMON }
+        if best.score < bar { return }
+        out.push(best)
+        for i in a..b { used[i] = true }
+    }
+}
+
+/// The best silence of one kind. It only means something for a kind that is steady outside it.
+priv fn silence(kind: u64, hits: [Hit], sums: [f64], all: f64) -> Option<Odd> {
+    let tiles = sums.len() - 1
+    let lines = sums[tiles]
+    if all < QUIET_MIN || hits.len() * 3 < tiles { return .None }
+    let counts: Vec<f64> = Vec.filled(tiles + 1, 0.0)
+    for i in 0..hits.len() { counts[hits[i].tile.to_u64() + 1] = hits[i].count.to_f64() }
+    for i in 0..tiles { counts[i + 1] = counts[i + 1] + counts[i] }
+    let low = Odd { kind, from: 0, to: 0, got: 0, want: 0.0, score: 0.0, why: Why.Quiet, line: 0, at: 0 }
+    // a kind doesn't count as quiet before its first line
+    for i in hits[0].tile.to_u64()..tiles {
+        for j in i + 1..tiles + 1 {
+            let e = all * (sums[j] - sums[i]) / lines
+            if e < QUIET_MIN { continue }
+            let c = counts[j] - counts[i]
+            if c * QUIET > e { continue }
+            let s = ratio(c, all, e)
+            if s > low.score { low = Odd { kind, from: i, to: j, got: c.to_u64(), want: e, score: s, why: Why.Quiet, line: 0, at: 0 } }
+        }
+    }
+    if low.score < EVIDENCE { return .None }
+    low.score = low.score / bumps(hits, sums, low.from, low.to)
+    if low.score < COMMON { return .None }
+    let outside = 0u64
+    for i in 0..hits.len() {
+        let t = hits[i].tile.to_u64()
+        if t < low.from || t >= low.to { outside = outside + 1 }
+        if t < low.from { low.line = hits[i].line; low.at = hits[i].last }
+    }
+    if outside * 2 > tiles - (low.to - low.from) { .Some(low) } else { .None }
+}
+
+/// Every odd kind of the log.
+pub fn odds(log: Log) -> Vec<Odd> needs { std.tasks.Tasks } {
+    let sums: Vec<f64> = [0.0]
+    for i in 0..log.sizes.len() { sums.push(sums[i] + log.sizes[i].to_f64()) }
+    let runs: Vec<Tile> = []
+    let from = 0u64
+    for i in 1..log.hits.len() + 1 {
+        if i == log.hits.len() || log.hits[i].kind != log.hits[from].kind { runs.push(Tile { lo: from, hi: i }); from = i }
+    }
+    let hits = log.hits.view_of()
+    let view = sums.view_of()
+    let kinds = log.kinds.view_of()
+    let found = std.tasks.par_map_dynamic(runs.view_of(), 16) { r: Tile =>
+        let k = hits[r.lo].kind.to_u64()
+        let all = kinds[k].count.to_f64()
+        let one: Vec<Odd> = []
+        if all >= 3.0 { bursts(k, Why.Burst, hits[r.lo..r.hi], view, mut one) }
+        match silence(k, hits[r.lo..r.hi], view, all) {
+            .Some(q) => { if one.len() == 0 || q.score > one[0].score { one.clear(); one.push(q) } },
+            .None => {},
+        }
+        one
+    }
+    let out: Vec<Odd> = []
+    for i in 0..found.len() { for j in 0..found[i].len() { out.push(found[i][j]) } }
+    news(runs, hits, view, mut out)
+    out
+}
+
+priv fn brief(hits: [Hit], r: Tile) -> bool {
+    if r.hi - r.lo > 2 || hits[r.hi - 1].tile > hits[r.lo].tile + 1u32 { return false }
+    hits[r.lo].count + (if r.hi - r.lo == 2 { hits[r.lo + 1].count } else { 0u64 }) <= 3
+}
+
+/// Kinds that came a few times in one place, within two tiles, and nowhere else. They are
+/// only reported if there are several in the same place.
+priv fn news(runs: Vec<Tile>, hits: [Hit], sums: [f64], mut out: Vec<Odd>) {
+    let tiles = sums.len() - 1
+    let rim = edge(tiles)
+    let born: Vec<u64> = Vec.filled(tiles, 0u64)
+    for i in 0..runs.len() {
+        let t = hits[runs[i].lo].tile.to_u64()
+        if brief(hits, runs[i]) { born[t] = born[t] + 1 }
+    }
+    let stream: Vec<Hit> = []
+    for t in rim..tiles {
+        if t + rim < tiles && born[t] > 0 { stream.push(Hit { kind: 0, tile: t.to_u32(), count: born[t], at: 0, line: 0, last: 0 }) }
+    }
+    let found: Vec<Odd> = []
+    bursts(0, Why.New, stream.view_of(), sums, mut found)
+    for f in 0..found.len() {
+        for i in 0..runs.len() {
+            let h = hits[runs[i].lo]
+            let t = h.tile.to_u64()
+            if t < found[f].from || t >= found[f].to || !brief(hits, runs[i]) { continue }
+            let got = 0u64
+            for j in runs[i].lo..runs[i].hi { got = got + hits[j].count }
+            out.push(Odd { kind: h.kind.to_u64(), from: found[f].from, to: found[f].to, got, want: 0.0, score: found[f].score, why: Why.New, line: h.line, at: h.at })
+        }
+    }
+}
+
+/// The start and the end of a log are always odd: things open and close there. This many tiles.
+pub fn edge(tiles: u64) -> u64 { if tiles >= 128 { 2 } else { 1 } }
+
+/// Gathers odd kinds into incidents, most evidence first. `loose` gets the ones at the start and the end
+/// of the log.
+pub fn incidents(all: Vec<Odd>, tiles: u64, mut loose: Vec<Odd>) -> Vec<Incident> {
+    let left = all.clone()
+    left.sort_by() { a, b => b.score.cmp(a.score) }
+    let taken: Vec<bool> = Vec.filled(left.len(), false)
+    let rim = edge(tiles)
+    let out: Vec<Incident> = []
+    for i in 0..left.len() {
+        let s = left[i]
+        // what begins with the log and is soon over is the start-up
+        let start = s.to <= rim || (s.from < rim && s.to * 8 <= tiles)
+        if start || s.from + rim >= tiles { taken[i] = true; loose.push(s) }
+    }
+    for i in 0..left.len() {
+        if taken[i] { continue }
+        let s = left[i]
+        let it = Incident { from: s.from, to: s.to, score: 0.0, odds: [] }
+        for j in i..left.len() {
+            let o = left[j]
+            if taken[j] || !together(s, o) { continue }
+            taken[j] = true
+            if o.score > it.score { it.score = o.score }
+            it.odds.push(o)
+        }
+        out.push(move it)
+    }
+    out.sort_by() { a, b => b.score.cmp(a.score) }
+    out
+}
+
+/// A tile with fewer lines than this is too short a moment for `beside`.
+priv const MOMENT: u64 = 200
+
+/// Lines that came once or twice, right at the start or the end of an incident, are put with it. The
+/// cause and the fix are often there: a restart, a changed table, a new release.
+pub fn beside(log: Log, mut found: Vec<Incident>) {
+    let tiles = log.cuts.len()
+    let rim = edge(tiles)
+    if log.lines / (if tiles > 0 { tiles } else { 1 }) < MOMENT { return }
+    let used: Vec<bool> = Vec.filled(log.real, false)
+    for i in 0..found.len() {
+        for j in 0..found[i].odds.len() { if found[i].odds[j].kind < log.real { used[found[i].odds[j].kind] = true } }
+    }
+    let hits = log.hits.view_of()
+    for h in 0..hits.len {
+        let k = hits[h].kind.to_u64()
+        let t = hits[h].tile.to_u64()
+        if k >= log.real || used[k] || log.kinds[k].count > 2 || t < rim || t + rim >= tiles { continue }
+        for i in 0..found.len() {
+            let a = found[i].from
+            let b = found[i].to - 1
+            if (t + 1 >= a && t <= a + 1) || (t + 1 >= b && t <= b + 1) {
+                used[k] = true
+                let score = found[i].score
+                found[i].odds.push(Odd { kind: k, from: t, to: t + 1, got: hits[h].count, want: 0.0, score, why: Why.New, line: hits[h].line, at: hits[h].at })
+                break
+            }
+        }
+    }
+}
+
+/// Whether `o` belongs to the incident that `s` started: it lies inside it, or covers about the same
+/// stretch.
+priv fn together(s: Odd, o: Odd) -> bool {
+    let lo = if s.from > 0 { s.from - 1 } else { 0u64 }
+    if o.from >= lo && o.to <= s.to + 1 { return true }
+    let a = if s.from > o.from { s.from } else { o.from }
+    let b = if s.to < o.to { s.to } else { o.to }
+    if b <= a { return false }
+    let wide = (if s.to > o.to { s.to } else { o.to }) - (if s.from < o.from { s.from } else { o.from })
+    (b - a) * 2 >= wide
+}

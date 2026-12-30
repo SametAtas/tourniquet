@@ -32,6 +32,8 @@ jobs:
         env:
           BLOOD_CPU: ${{ matrix.cpu }}
         run: blood build --release --opt z --lto full --target ${{ matrix.target }} -o ../tourniquet-${{ matrix.name }}
+      - name: Show the size and the checksum
+        run: wc -c tourniquet-* && shasum -a 256 tourniquet-*
       - uses: actions/upload-artifact@v5
         with:
           name: tourniquet-${{ matrix.name }}

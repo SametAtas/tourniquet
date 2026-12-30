@@ -1,0 +1,374 @@
+/// `tourniquet npm test`: runs a command with its output going to a file. The kinds of lines of a run that
+/// passes are saved as text under `~/.cache/tourniquet`. The report on a run that fails has the kinds that
+/// are in no saved run.
+namespace tourniquet
+
+/// Where a command's memory stands.
+struct Shelf {
+    /// `~/.cache/tourniquet/FOLDER`, one for each folder commands are run in.
+    folder: str,
+    /// In it, one directory for each command.
+    dir: str,
+}
+
+priv const NEW_MOST: u64 = 20
+/// After a run that passed, at most this many new lines, and only those that look like trouble.
+priv const PASS_MOST: u64 = 5
+priv const PASS_BAR: f64 = 3.0
+/// Lines that every good run had and this one didn't.
+priv const GONE_MOST: u64 = 3
+
+priv fn slug(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let low = std.bytes.of_str(text)
+    for i in 0..low.len() {
+        if out.len() == 40 { break }
+        let b = low.byte(i)
+        let fine = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b == 46 && out.len() > 0)
+        if fine { out.push_byte(b) } else if out.len() > 0 && out.byte(out.len() - 1) != 45 { out.push_byte(45) }
+    }
+    out.push_byte(45)
+    out.push_hex(word_hash(low.view_of()) & 0xffff_ffff, 8, .Lower)
+    out.into_str_lossy()
+}
+
+/// The folder a memory belongs to. A git worktree shares the memory of its repository, so an agent
+/// that works in a new worktree can use the good runs saved from another.
+priv fn home_of(cwd: str) -> str needs { std.sys.Fs } {
+    let at = cwd.clone()
+    loop {
+        let text = try { std.sys.Fs.read_text("${at}/.git")? } catch { _ => "" }
+        let mark = "/.git/worktrees/"
+        if text.starts_with("gitdir: ") {
+            let i = text.find(mark) ?? { return cwd.clone() }
+            return "${text[8..i]}${cwd[at.len()..cwd.len()]}"
+        }
+        let i = at.rfind("/") ?? 0u64
+        if i == 0 { return cwd.clone() }
+        at = at[0..i].clone()
+    }
+}
+
+priv fn root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("TOURNIQUET_HOME") { .Some(p) => return p, .None => {} }
+    match std.sys.Env.var_non_empty("XDG_CACHE_HOME") { .Some(p) => return "${p}/tourniquet", .None => {} }
+    match std.sys.Env.var_non_empty("HOME") { .Some(p) => "${p}/.cache/tourniquet", .None => "/tmp/tourniquet" }
+}
+
+/// Creates `dir` inside the memory folder. The memory folder is created for this user only, because the
+/// saved output of a command can have secrets in it.
+fn make_shelf(dir: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let top = root()
+    if !(std.sys.Fs.exists(top) ?? false) {
+        let i = top.rfind("/") ?? 0u64
+        if i > 0 { std.sys.Fs.make_dir_all(top[0..i])? }
+        try { std.sys.Fs.create_dir_mode(top, 448)? } catch { _ => {} }   // rwx for the user, nothing for others
+    }
+    std.sys.Fs.make_dir_all(dir)?
+}
+
+fn here() -> str needs { std.sys.Env, std.sys.Fs } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { _ => "." }
+    "${root()}/${slug(home_of(cwd))}"
+}
+
+/// The whole output of the last command run in this folder, for `-l` and `-k` without a file.
+pub fn last_log() -> str needs { std.sys.Env, std.sys.Fs } {
+    try { std.sys.Fs.read_text("${here()}/last")? } catch { _ => "" }
+}
+
+priv fn read_memory(path: str) -> Memory needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut bytes)? } catch { _ => {} }
+    Memory.read(bytes.view_of())
+}
+
+priv fn save(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, bytes)? } catch { _ => {} }
+}
+
+/// How many words two commands begin with in common.
+priv fn alike(a: Vec<str>, b: Vec<str>) -> u64 {
+    let n = 0u64
+    while n < a.len() && n < b.len() && a[n].eq(b[n]) { n = n + 1 }
+    n
+}
+
+/// What a command is compared with when it has no good run itself: the memory of the command in this
+/// folder that begins most like it, such as `pytest` for `pytest tests/test_app.py`. Its name too.
+priv fn sibling(shelf: Shelf, words: Vec<str>) -> (Memory, str) needs { std.sys.Fs } {
+    let best = Memory.new()
+    let name = ""
+    let most = 0u64
+    let list = try { std.sys.Fs.list(shelf.folder)? } catch { _ => [] }
+    for i in 0..list.len() {
+        let dir = "${shelf.folder}/${list[i].name}"
+        let text = try { std.sys.Fs.read_text("${dir}/command")? } catch { _ => "" }
+        let other: Vec<str> = []
+        for w in text.lines() { other.push(w.clone()) }
+        let n = alike(words, other)
+        if n <= most { continue }
+        let m = read_memory("${dir}/good")
+        if m.runs == 0 { continue }
+        best = m
+        name = typed(other)
+        most = n
+    }
+    (best, name)
+}
+
+pub fn span_text(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    if s < 10 { return "${s}.${ns / 100_000_000 % 10} s" }
+    if s < 60 { return "${s} s" }
+    if s < 3600 { return "${s / 60} min ${s % 60} s" }
+    "${s / 3600} h ${s / 60 % 60} min"
+}
+
+/// The status line while a command runs: the time, the number of lines, and the last line.
+priv fn beat(start: u64, lines: u64, last: str, cols: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\r\x1b[2K\x1b[2m")
+    let text = "${span_text(std.sys.Clock.now() - start)}  ${plural(lines, "line")}  ${last}"
+    let line = std.bytes.of_str(text)
+    write_line(mut out, line.view_of()[0..if line.len() + 1 > cols && cols > 1 { cols - 1 } else { line.len() }], 0, cols)
+    out.push_str("\x1b[0m")
+    try { std.sys.Stdio.write_err_bytes(out.view_of())? } catch { _ => {} }
+}
+
+/// The shell for a command line given as one word: the person's own when it is one that reads `sh`.
+priv fn shell_name() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("SHELL") {
+        .Some(p) => if p.ends_with("/bash") || p.ends_with("/zsh") || p.ends_with("/ksh") || p.ends_with("/dash") { p } else { "sh" },
+        .None => "sh",
+    }
+}
+
+/// Starts the command with its output going to the file `log`, waits for it, and gives its exit code
+/// and what to say about it.
+priv fn launch(words: Vec<str>, log: str) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let shell = words.len() == 1 && words[0].contains(" ")
+    let cmd = if shell { std.sys.command(shell_name()) } else { std.sys.command(words[0]) }
+    if shell { cmd.args.push("-c"); cmd.args.push(words[0].clone()) }
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .File { path: log.clone() },
+        stderr: .File { path: log.clone() },
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+    let exit = if std.sys.ColorMode.Auto.is_enabled(2) { watch(mut child, log) } else { std.Option<std.sys.Exit>.None }
+    let done = match exit {
+        .Some(e) => { let _ = std.sys.IoChild.close_exit(move child)?; e },
+        .None => std.sys.IoChild.wait(move child)?,
+    }
+    match done {
+        .Code { code } => (code, if code == 0 { "passed" } else { "failed with exit code ${code}" }),
+        .Signal { number } => (128u8 + number, if number == 9 { "was killed, often a sign of too little memory" } else { "was stopped by signal ${number}" }),
+        .Unknown => (1u8, "ended in an unknown way"),
+    }
+}
+
+/// Keeps one line of the terminal up to date until the command ends.
+priv fn watch(mut child: std.sys.IoChild, log: str) -> Option<std.sys.Exit> needs { std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.sys.Process, std.os.Libc } {
+    let start = std.sys.Clock.now()
+    let fd = try { open_raw(log)? } catch { _ => { return .None } }
+    let at = 0u64
+    let lines = 0u64
+    let last = ""
+    let chunk: Vec<u8> = Vec.filled(1 << 20, 0u8)
+    let done = std.Option<std.sys.Exit>.None
+    let part = std.bytes.Bytes.new()
+    loop {
+        done = try { std.sys.IoChild.wait_within(mut child, 100_000_000)? } catch { _ => { break } }
+        let more = true
+        while more { more = try { read_more(fd, false, mut at, mut part, mut chunk)? } catch { _ => false }
+            let view = part.view_of()
+            lines = lines + newlines(view)
+            let end = view.len
+            while end > 0 && view[end - 1] <= 32 { end = end - 1 }
+            let from = end
+            while from > 0 && view[from - 1] != 10 && view[from - 1] != 13 { from = from - 1 }
+            if end > from { let text = std.bytes.Bytes.new(); text.push_bytes(view[from..end]); last = match clean(text.view_of()) { .Some(c) => c.into_str_lossy(), .None => text.into_str_lossy() } }
+            part.clear()
+        }
+        if done is .Some { break }
+        if std.sys.Clock.now() - start > 400_000_000 {
+            let tty = std.os.from_raw(2)
+            let cols = try { std.sys.Tty.winsize(tty)?.cols.to_u64() } catch { _ => 100u64 }
+            let _ = std.os.into_raw(move tty)
+            beat(start, lines, last, cols)
+        }
+    }
+    close_raw(fd)
+    try { std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\x1b[2K").view_of())? } catch { _ => {} }
+    done
+}
+
+/// The rows of a report for `kept`. `marked` kinds get a plus.
+fn rows_of(kept: Vec<Fresh>, tried: Memory) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for i in 0..kept.len() {
+        let f = kept[i]
+        let note = if tried.runs > 0 && !tried.has(f.hash) { "+" } else { "" }
+        if f.count > 1 { note = if note.len() > 0 { "+ x${commas(f.count)}" } else { "x${commas(f.count)}" } }
+        rows.push(Row { line: f.line, note, at: f.at, hot: f.look.strong })
+    }
+    rows
+}
+
+/// The first lines, in the order a good run prints them, that every good run had and this one lacks. Not
+/// those that a new line already speaks of, as `test pays ... FAILED` does of `test pays ... ok`.
+priv fn write_gone(mut out: std.bytes.Bytes, m: Memory, sense: Sense, fresh: Vec<Fresh>, log: Log, color: bool) {
+    let told = Table.new(1024)
+    for i in 0..fresh.len() { if fresh[i].look.about != 0 { told.add(fresh[i].look.about, 1, 0, 0, 0); told.add(fresh[i].look.first, 1, 0, 0, 0) } }
+    let there = Table.new(1024)
+    for i in 0..log.real { there.add(log.kinds[i].hash, 1, 0, 0, 0) }
+    let n = 0u64
+    let text = std.bytes.Bytes.new()
+    for i in 0..m.rows.len() {
+        let k = m.rows[i]
+        if k.runs < m.runs || there.find(k.hash).count > 0 || blank(m.text.view_of()[0..k.to], k.from) { continue }
+        let look = sense.weigh(m.text.view_of()[k.from..k.to])
+        if !look.says || look.about == 0 || told.find(look.about).count > 0 { continue }
+        n = n + 1
+        if n > GONE_MOST { continue }
+        text.push_str("  ")
+        let short = squeeze(m.text.view_of()[k.from..k.to])
+        write_line(mut text, short.view_of(), 0, 200)
+        text.push_byte(10)
+    }
+    if n == 0 { return }
+    out.push_byte(10)
+    paint(mut out, color, "1", if m.runs == 1 { "missing, though the good run had it" } else { "missing, though every good run had it" })
+    out.push_byte(10)
+    out.push_bytes(text.view_of())
+    if n > GONE_MOST { out.push_str("  and ${plural(n - GONE_MOST, "more kind")}\n") }
+}
+
+/// The command as one would type it.
+priv fn typed(words: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..words.len() {
+        if i > 0 { out.push_byte(32) }
+        let w = words[i]
+        let quote = words.len() > 1 && (w.len() == 0 || w.contains(" ") || w.contains("$") || w.contains("\"") || w.contains(";"))
+        if quote { out.push_byte(39) }
+        out.push_str(w)
+        if quote { out.push_byte(39) }
+    }
+    out.into_str_lossy()
+}
+
+/// Runs `words` and prints the report. Gives the command's own exit code.
+pub fn run(words: Vec<str>, style: Style, call_it_good: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let name = typed(words)
+    let folder = here()
+    let shelf = Shelf { folder, dir: "${folder}/${slug(name)}" }
+    try { make_shelf(shelf.dir)? } catch { _ => {
+        std.sys.Stdio.eprintln("tourniquet: can't write to ${shelf.dir}")
+        return 126
+    } }
+    let raw = "${shelf.dir}/run.${std.sys.Clock.wall().ns}.log"
+    let whole = "${shelf.dir}/last.log"
+    save(raw, [])   // made first, so that only this user can read it
+    let start = std.sys.Clock.now()
+    let (code, how) = try { launch(words, raw)? } catch {
+        std.sys.IoError { kind, .. } => {
+            try { std.sys.Fs.remove(raw)? } catch { _ => {} }
+            if !(std.sys.Fs.exists("${shelf.dir}/command") ?? false) { try { std.sys.Fs.remove_tree(shelf.dir)? } catch { _ => {} } }
+            std.sys.Stdio.eprintln("tourniquet: can't run ${words[0]}: ${if kind is .NotFound { "there is no such file or command" } else { kind.message() }}")
+            return if kind is .NotFound { 127 } else { 126 }
+        },
+    }
+    let took = std.sys.Clock.now() - start
+
+    // the whole output, cleaned, stays until the next run
+    let map = try { open(raw)? } catch { _ => std.ReadMap.empty() }
+    match clean(map.view_of()) {
+        .Some(c) => {
+            shut(move map)
+            save(whole, c.clone().into_vec())
+            try { std.sys.Fs.remove(raw)? } catch { _ => {} }
+            map = std.ReadMap.from_bytes(move c)
+        },
+        .None => { try { std.sys.Fs.rename(raw, whole)? } catch { _ => {} } },
+    }
+    save("${shelf.dir}/command", std.bytes.of_str("${std.text.join(words, "\n")}\n"))
+    save("${shelf.folder}/last", std.bytes.of_str(whole))
+    let data = map.view_of()
+    let log = fold(data)
+
+    let known = read_memory("${shelf.dir}/good")
+    let own = known.runs > 0
+    let other = ""
+    if !own { let (m, n) = sibling(shelf, words); known = m; other = n }
+    let tried = read_memory("${shelf.dir}/tries")
+    let sense = Sense.new(known)
+    let fresh = unknown(known, sense, data, log)
+
+    let out = std.bytes.Bytes.new()
+    let good = code == 0 || call_it_good
+    paint(mut out, style.color, if good { "1;32" } else { "1;31" }, "${name} ${how}")
+    out.push_str(" after ${span_text(took)}, ${plural(log.lines, "line")}")
+    if good && code != 0 { out.push_str(". Saved as a good run, as you asked\n") } else if good { write_passed(mut out, known, own, fresh, data, style) } else {
+        write_failed(mut out, known, sense, other, tried, fresh, data, log, style)
+        out.push_str("\nthe whole output: ${whole}\n")
+    }
+    if good {
+        if !own { known = Memory.new() }
+        known.learn(data, log)
+        let text = std.bytes.Bytes.new()
+        known.write(mut text)
+        save("${shelf.dir}/good", text.into_vec())
+        try { std.sys.Fs.remove("${shelf.dir}/tries")? } catch { _ => {} }
+    } else {
+        tried.runs = tried.runs + 1
+        for i in 0..fresh.len() { tried.meet(data, fresh[i].hash, fresh[i].at) }
+        let text = std.bytes.Bytes.new()
+        tried.write(mut text)
+        save("${shelf.dir}/tries", text.into_vec())
+    }
+    shut(move map)
+    std.sys.Stdio.write_out(out)?
+    code
+}
+
+priv fn write_passed(mut out: std.bytes.Bytes, known: Memory, own: bool, fresh: Vec<Fresh>, data: [u8], style: Style) {
+    if !own { out.push_str(". Saved as the first good run\n"); return }
+    let odd: Vec<Fresh> = []
+    for i in 0..fresh.len() { if fresh[i].look.score >= PASS_BAR { odd.push(fresh[i]) } }
+    if odd.len() == 0 { out.push_str(", nothing unusual\n"); return }
+    out.push_str(". It passed, but these lines are new:\n\n")
+    let kept = pick(odd, PASS_MOST)
+    write_rows(mut out, data, rows_of(kept, Memory.new()), style.color)
+    if odd.len() > kept.len() { out.push_str("  and ${commas(odd.len() - kept.len())} more\n") }
+}
+
+fn write_failed(mut out: std.bytes.Bytes, known: Memory, sense: Sense, other: str, tried: Memory, fresh: Vec<Fresh>, data: [u8], log: Log, style: Style) {
+    let room = if style.room > 0 { style.room } else { NEW_MOST }
+    if log.lines == 0 { out.push_str(". It printed nothing.\n"); return }
+    let kept = pick(fresh, room)
+    if known.runs == 0 {
+        out.push_str(".\nNo good run is saved yet. These lines look most like the reason:\n\n")
+    } else {
+        let against = if other.len() > 0 { "`${other}`, as this command has no good run yet" } else { plural(known.runs, "good run") }
+        out.push_str(".\n${if fresh.len() == 0 { "No line is new" } else { if fresh.len() == 1 { "1 line is new" } else { "${commas(fresh.len())} lines are new" } }} against ${against}.")
+        if tried.runs > 0 {
+            let more = 0u64
+            for i in 0..fresh.len() { if !tried.has(fresh[i].hash) { more = more + 1 } }
+            let there = Table.new(1024)
+            for i in 0..fresh.len() { there.add(fresh[i].hash, 1, 0, 0, 0) }
+            let less = 0u64
+            for i in 0..tried.rows.len() { if tried.rows[i].last == tried.runs && there.find(tried.rows[i].hash).count == 0 { less = less + 1 } }
+            if more == 0 && less == 0 { out.push_str(" The same as the last try.") } else {
+                out.push_str(" Since the last try, ${commas(more)} came (+) and ${commas(less)} went away.")
+            }
+        }
+        out.push_str(if kept.len() < fresh.len() { "\nThe ${kept.len()} that look most like the reason:\n" } else { "\n" })
+        if fresh.len() > 0 { out.push_byte(10) }
+    }
+    write_rows(mut out, data, rows_of(kept, if known.runs == 0 { Memory.new() } else { tried }), style.color)
+    if known.runs > 0 { write_gone(mut out, known, sense, fresh, log, style.color) }
+}

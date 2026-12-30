@@ -1,0 +1,173 @@
+/// The command line: reads the options and starts the mode they ask for.
+namespace tourniquet
+
+const HELP: str = "tourniquet runs a command. If it fails, it prints the lines that no good run had.\n\n  tourniquet npm test             run a test or build command\n  tourniquet good.log bad.log     compare log files, the failed one last\n  tourniquet app.log              find what changed in one log file\n  tourniquet -f app.log           follow a growing log and report what changes\n  tourniquet -l 1200 [app.log]    the lines around line 1200, of the last command if no log is named\n  tourniquet -k 1200 [app.log]    every line of the same kind as line 1200\n  tourniquet ci [ADDRESS]         compare a failed GitHub Actions run with the last good ones\n  tourniquet mcp                  start an MCP server with four tools for log files\n  tourniquet hook                 a Claude Code hook that adds `tourniquet` to tests and builds\n\n  -n LINES   how many lines to print at most (60 for one log, else 20)\n  --good     save this run as a good one, even if it fails\n  --counts   every kind with its count, like `sort | uniq -c | sort -n`\n  -          read standard input\n\nThe kinds of lines of good runs and the last output are saved as text in ~/.cache/tourniquet.\nA kind is a line with every word that has a digit in it replaced by #.\n"
+
+@derive(Copy)
+enum Job { Report, Counts, Follow, Lines, Same, Run, Help }
+
+struct Ask { files: Vec<str>, job: Job, line: u64, style: Style, good: bool }
+
+priv fn number(s: str) -> u64 { try { std.num.parse_u64(s)? } catch { _ => 0u64 } }
+
+/// Whether `a` is a command and not a log: any name that is no plain file, or a file that may be
+/// executed.
+priv fn runs(a: str) -> bool needs { std.sys.Fs } {
+    if a.eq("-") || a.eq("mcp") { return false }
+    let mode = try { let at = std.sys.Fs.resolve(a)?; let s = std.sys.Fs.stat(at)?; if s.kind is .File { s.mode } else { 0u16 } } catch { _ => { return true } }
+    mode & 73 != 0 && a.contains("/")
+}
+
+priv fn parse(args: Vec<str>) -> Option<Ask> needs { std.sys.Fs } {
+    let ask = Ask { files: [], job: Job.Report, line: 0, style: Style { room: 0, color: false }, good: false }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a.eq("-h") || a.eq("--help") {
+            ask.job = Job.Help
+        } else if a.eq("--counts") {
+            ask.job = Job.Counts
+        } else if a.eq("--good") {
+            ask.good = true
+        } else if a.eq("-f") {
+            ask.job = Job.Follow
+        } else if a.eq("-n") || a.eq("-l") || a.eq("-k") {
+            i = i + 1
+            if i == args.len() { return .None }
+            let n = number(args[i])
+            if n == 0 { return .None }
+            if a.eq("-n") { ask.style.room = n } else {
+                ask.line = n
+                ask.job = if a.eq("-l") { Job.Lines } else { Job.Same }
+            }
+        } else if ask.job is Job.Report && ask.files.len() == 0 && (a.eq("--") || a.eq("run") || ((a.len() < 2 || a.byte(0) != 45) && runs(a))) {
+            // everything from here on belongs to the command
+            ask.job = Job.Run
+            let from = if a.eq("--") || a.eq("run") { i + 1 } else { i }
+            for j in from..args.len() { ask.files.push(args[j].clone()) }
+            return if ask.files.len() > 0 { .Some(ask) } else { .None }
+        } else if a.len() > 1 && a.byte(0) == 45 {
+            return .None
+        } else {
+            ask.files.push(a.clone())
+        }
+        i = i + 1
+    }
+    .Some(ask)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let ask = match parse(args) {
+        .Some(a) => a,
+        .None => { quit("I don't know that option, try --help"); return },
+    }
+    if ask.style.room == 0 { ask.style.room = match ask.job { .Lines => 20, .Same => 20, .Run => 20, _ => if ask.files.len() > 1 { 20 } else { 60 } } }
+    ask.style.color = std.sys.ColorMode.Auto.is_enabled(1)
+    if ask.job is Job.Run {
+        if ask.files[0].eq("ci") && ask.files.len() < 3 {
+            let code = provide { std.tasks.Tasks = std.tasks.PoolTasks } { ci(if ask.files.len() == 2 { ask.files[1] } else { "" }, ask.style)? }
+            std.os.exit(code)
+        }
+        if ask.files[0].eq("hook") && ask.files.len() == 1 { hook()?; return }
+        let code = provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(ask.files, ask.style, ask.good)? }
+        std.os.exit(code)
+    }
+    if ask.files.len() == 0 && (ask.job is Job.Lines || ask.job is Job.Same) {
+        let last = last_log()
+        if last.len() > 0 { ask.files.push(last) }
+    }
+    if ask.job is Job.Help || ask.files.len() == 0 {
+        std.sys.Stdio.write_out(HELP)?
+        return
+    }
+    if ask.files.len() == 1 && ask.files[0].eq("mcp") {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { serve()? }
+        return
+    }
+    if ask.job is Job.Follow {
+        let path = ask.files[0]
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            try { follow(path, ask.style.color)? } catch {
+                std.os.Errno { .. } => quit("can't read ${path}"),
+                std.sys.IoError { .. } => {},
+            }
+        }
+        return
+    }
+    let map = need(ask.files[ask.files.len() - 1])
+    if !(ask.job is Job.Counts) { map = washed(move map) }
+    let out = std.bytes.Bytes.new()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data = map.view_of()
+        match ask.job {
+            .Counts => { let log = fold(data); write_counts(mut out, data, log) },
+            .Lines => write_lines(mut out, data, ask.line, ask.style.room, ask.style.color),
+            .Same => write_same(mut out, data, ask.line, ask.style.room, ask.style.color),
+            _ => {
+                let log = fold(data)
+                if ask.files.len() > 1 {
+                    let known = Memory.new()
+                    for i in 0..ask.files.len() - 2 {
+                        let good = washed(need(ask.files[i]))
+                        known.learn(good.view_of(), fold(good.view_of()))
+                        shut(move good)
+                    }
+                    let good = washed(need(ask.files[ask.files.len() - 2]))
+                    let old = fold(good.view_of())
+                    known.learn(good.view_of(), old)
+                    write_diff(mut out, known, good.view_of(), old, data, log, ask.style)
+                    shut(move good)
+                } else {
+                    write_report(mut out, data, log, ask.style)
+                }
+            },
+        }
+    }
+    shut(move map)
+    std.sys.Stdio.write_out(out)?
+}
+
+/// The file mapped into memory, or all of standard input for `-`. A pipe is read to its end.
+pub fn open(path: str) -> std.ReadMap needs { std.sys.Stdio, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    if path.eq("-") { return std.ReadMap.from_bytes(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) }
+    try { std.os.mmap_ro(path)? } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EINVAL { fail std.os.Errno { code } }
+            let bytes = std.bytes.Bytes.new()
+            let name = std.bytes.of_str(path)
+            std.os.read_file_bytes(name.view_of(), mut bytes)?
+            std.ReadMap.from_bytes(move bytes)
+        },
+    }
+}
+
+/// Bigger files than this are read as they are.
+priv const WASH_MOST: u64 = 1 << 28
+
+/// The log without colour codes and overdrawn lines, for one that has them. Its lines keep their numbers.
+pub fn washed(move map: std.ReadMap) -> std.ReadMap {
+    if map.view_of().len > WASH_MOST { return map }
+    match clean(map.view_of()) {
+        .Some(c) => { shut(move map); std.ReadMap.from_bytes(move c) },
+        .None => map,
+    }
+}
+
+priv fn need(path: str) -> std.ReadMap needs { std.sys.Stdio, std.os.Libc } {
+    try { open(path)? } catch {
+        _ => {
+            quit("can't read ${if path.eq("-") { "standard input" } else { path }}")
+            std.ReadMap.empty()
+        },
+    }
+}
+
+priv fn quit(why: str) needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln("tourniquet: ${why}")
+    std.os.exit(2)
+}
+
+pub fn shut(move map: std.ReadMap) {
+    try { map.close()? } catch { std.os.Errno { .. } => {} }
+}

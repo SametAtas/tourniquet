@@ -1,0 +1,476 @@
+/// `tourniquet -f app.log`: follow a growing log and report changes. What the log already holds
+/// counts as normal. After that three things are reported: a kind of line never seen before, a kind that
+/// comes far more often than it should, and a kind that stops.
+///
+/// The arithmetic is the one in `find`, with seconds in place of tiles. How often a kind should come is
+/// its share of all lines so far, so a busy hour alone is not reported.
+namespace tourniquet
+
+/// Seconds of memory.
+const SPAN: u64 = 64
+/// Longest text kept of a line.
+priv const KEEP: u64 = 400
+/// A kind never seen before is only reported once new kinds are rare. The chance that the next line is a new kind
+/// is about the number of kinds seen once over the number of lines (Good and Turing). This is the bar.
+priv const NEWS: f64 = 0.01
+priv const NEWS_AFTER: u64 = 1000
+
+@derive(Copy)
+pub enum State { Calm, High, Low }
+
+/// One kind, watched.
+struct Pulse { count: u64, text: std.bytes.Bytes, line: u64, state: State, since: u64, group: u64 }
+
+/// The codes that share the text before them. `group` in a pulse is a place in this list, or `NONE`.
+@derive(Copy)
+struct Group { codes: u64, total: u64 }
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+pub struct Watch {
+    place: Table,
+    pulses: Vec<Pulse>,
+    group_place: Table,
+    groups: Vec<Group>,
+    /// How many of `pulses` are kinds, not codes.
+    real: u64,
+    /// `SPAN` seconds for each kind, and for all lines.
+    ring: Vec<u32>,
+    all: Vec<u64>,
+    second: u64,
+    lines: u64,
+    once: u64,
+}
+
+/// Something that changed in kind `kind`.
+@derive(Copy)
+pub struct Change { kind: u64, state: State, got: u64, want: f64, seconds: u64, score: f64 }
+
+priv fn clip(data: [u8], at: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_line(mut out, data, at, KEEP)
+    out
+}
+
+/// A watch that has seen `data`, folded as `log`.
+pub fn Watch.learn(data: [u8], log: Log) -> Watch {
+    let w = Watch {
+        place: Table.new(1024), pulses: [], group_place: Table.new(1024), groups: [], real: log.real,
+        ring: [], all: Vec.filled(SPAN, 0u64), second: 0, lines: log.lines, once: 0,
+    }
+    for i in 0..log.real {
+        w.add(data, log.kinds[i].hash, log.kinds[i].count, log.kinds[i].last, log.kinds[i].line, NONE)
+        if log.kinds[i].count == 1 { w.once = w.once + 1 }
+    }
+    for i in 0..log.codes.len() {
+        let k = log.codes[i]
+        let g = w.group(k.last)
+        w.groups[g].codes = w.groups[g].codes + 1
+        w.groups[g].total = w.groups[g].total + k.count
+        if w.groups[g].codes <= CODES_MOST { w.add(data, k.hash, k.count, k.at, k.line, g) }
+    }
+    w
+}
+
+priv fn Watch.add(mut w: Watch, data: [u8], hash: u64, count: u64, at: u64, line: u64, group: u64) {
+    w.place.add(hash, 1, w.pulses.len(), 0, 0)
+    w.pulses.push(Pulse { count, text: clip(data, at), line, state: State.Calm, since: 0, group })
+    for _ in 0..SPAN { w.ring.push(0u32) }
+}
+
+/// The place of the group with hash `hash`, made when it isn't there.
+priv fn Watch.group(mut w: Watch, hash: u64) -> u64 {
+    let p = w.group_place.find(hash)
+    if p.count > 0 { return p.at }
+    w.group_place.add(hash, 1, w.groups.len(), 0, 0)
+    w.groups.push(Group { codes: 0, total: 0 })
+    w.groups.len() - 1
+}
+
+/// Whether pulse `k` is a kind, or a code in a group that has only a few.
+priv fn Watch.counts(w: Watch, k: u64) -> bool {
+    let g = w.pulses[k].group
+    g == NONE || (w.groups[g].codes >= 2 && w.groups[g].codes <= CODES_MOST)
+}
+
+/// Whether new kinds are rare enough by now to be reported.
+pub fn Watch.settled(w: Watch) -> bool {
+    w.lines >= NEWS_AFTER && w.once.to_f64() <= NEWS * w.lines.to_f64()
+}
+
+/// Takes in whole lines. Gives the kinds and codes never seen before that should be reported.
+pub fn Watch.feed(mut w: Watch, data: [u8]) -> Vec<u64> {
+    let news: Vec<u64> = []
+    let settled = w.settled()
+    let part = fold_part(data, 0, data.len)
+    let slot = w.second % SPAN
+    for i in 0..part.kinds.len() {
+        let k = part.kinds[i]
+        let p = w.place.find(k.hash)
+        let at = if p.count > 0 { p.at } else { w.pulses.len() }
+        if p.count == 0 {
+            w.add(data, k.hash, 0, k.at, w.lines + k.line + 1, NONE)
+            w.real = w.real + 1
+            w.once = w.once + 1
+            if settled { news.push(at) }
+        } else {
+            w.pulses[at].text = clip(data, k.last)
+        }
+        let before = w.pulses[at].count
+        w.pulses[at].count = before + k.count
+        if before <= 1 && before + k.count > 1 { w.once = w.once - 1 }
+        w.ring[at * SPAN + slot] = w.ring[at * SPAN + slot] + k.count.to_u32()
+    }
+    let kinds = news.len()
+    for i in 0..part.codes.len() {
+        let k = part.codes[i]
+        let g = w.group(k.last)
+        let p = w.place.find(k.hash)
+        let at = if p.count > 0 { p.at } else { w.pulses.len() }
+        if p.count == 0 {
+            if w.groups[g].codes > CODES_MOST { continue }
+            w.groups[g].codes = w.groups[g].codes + 1
+            w.add(data, k.hash, 0, k.at, w.lines + k.line + 1, g)
+            // news in a group that is well known, unless its whole line is news already
+            let known = w.groups[g].codes <= CODES_MOST && w.groups[g].total >= w.groups[g].codes * 100
+            for j in 0..kinds { if w.pulses[news[j]].line == w.lines + k.line + 1 { known = false } }
+            if settled && known { news.push(at) }
+        } else {
+            w.pulses[at].text = clip(data, k.at)
+        }
+        w.groups[g].total = w.groups[g].total + k.count
+        w.pulses[at].count = w.pulses[at].count + k.count
+        w.ring[at * SPAN + slot] = w.ring[at * SPAN + slot] + k.count.to_u32()
+    }
+    w.all[slot] = w.all[slot] + part.lines
+    w.lines = w.lines + part.lines
+    news.sort_by() { a, b => w.pulses[a].line.cmp(w.pulses[b].line) }
+    news
+}
+
+/// Lines of kind `kind` in the last `n` seconds.
+pub fn Watch.recent(w: Watch, kind: u64, n: u64) -> u64 {
+    let sum = 0u64
+    for i in 0..n { if i <= w.second { sum = sum + w.ring[kind * SPAN + (w.second - i) % SPAN].to_u64() } }
+    sum
+}
+
+/// All lines in the last `n` seconds.
+pub fn Watch.flow(w: Watch, n: u64) -> u64 {
+    let sum = 0u64
+    for i in 0..n { if i <= w.second { sum = sum + w.all[(w.second - i) % SPAN] } }
+    sum
+}
+
+/// Lines of kind `kind`, or of all kinds for `NONE`, in the last `n` whole seconds. The second that is
+/// still running would only pull the number down.
+fn Watch.whole(w: Watch, kind: u64, n: u64) -> u64 {
+    let sum = 0u64
+    for i in 1..n + 1 {
+        if i > w.second { break }
+        let slot = (w.second - i) % SPAN
+        sum = sum + (if kind == NONE { w.all[slot] } else { w.ring[kind * SPAN + slot].to_u64() })
+    }
+    sum
+}
+
+/// How uneven a kind was in the seconds before the last `n`: 1 is what chance alone gives.
+priv fn Watch.bumps(w: Watch, kind: u64, n: u64, rate: f64) -> f64 {
+    let sum = 0.0f64
+    let seen = 0u64
+    for i in n..SPAN - 1 {
+        if i > w.second { break }
+        let slot = (w.second - i) % SPAN
+        let due = rate * w.all[slot].to_f64()
+        if due <= 0.0 { continue }
+        let gap = w.ring[kind * SPAN + slot].to_f64() - due
+        sum = sum + gap * gap / due
+        seen = seen + 1
+    }
+    if seen < 5 { return 1.0 }
+    let b = sum / (seen - 1).to_f64()
+    if b > 1.0 { b } else { 1.0 }
+}
+
+/// Ends the current second and answers what changed in it, strongest first.
+pub fn Watch.tick(mut w: Watch) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let spans = [1u64, 3, 10, 30]
+    let flows = [w.flow(1), w.flow(3), w.flow(10), w.flow(30)]
+    let total = w.lines.to_f64()
+    for k in 0..w.pulses.len() {
+        if !w.counts(k) { continue }
+        let all = w.pulses[k].count.to_f64()
+        let best = Change { kind: k, state: State.Calm, got: 0, want: 0.0, seconds: 0, score: 0.0 }
+        for i in 0u64..4 {
+            let flow = flows[i].to_f64()
+            if spans[i] > w.second + 1 || flow == 0.0 || flow * 3.0 > total { continue }
+            let got = w.recent(k, spans[i])
+            let c = got.to_f64()
+            // the share it had before this stretch
+            let rate = (all - c) / (total - flow)
+            let want = rate * flow
+            let due = all * flow / total
+            let high = got >= 5 && c >= BURST * want
+            let low = want >= QUIET_MIN && c * QUIET <= want
+            if !high && !low { continue }
+            let score = ratio(c, all, due)
+            if score <= best.score || score < COMMON { continue }
+            score = score / w.bumps(k, spans[i], rate)
+            if score <= best.score || score < COMMON { continue }
+            best = Change { kind: k, state: if high { State.High } else { State.Low }, got, want, seconds: spans[i], score }
+        }
+        match w.pulses[k].state {
+            .Calm => if best.score > 0.0 {
+                w.pulses[k].state = best.state
+                w.pulses[k].since = w.second
+                out.push(best)
+            },
+            .High => {
+                let flow = flows[1].to_f64()
+                let rate = all / total
+                if flow > 0.0 && w.recent(k, 3).to_f64() < 2.0 * rate * flow + 1.0 {
+                    w.pulses[k].state = State.Calm
+                    out.push(Change { kind: k, state: State.Calm, got: 0, want: 0.0, seconds: w.second - w.pulses[k].since, score: 0.0 })
+                }
+            },
+            .Low => if w.recent(k, 1) > 0 {
+                w.pulses[k].state = State.Calm
+                out.push(Change { kind: k, state: State.Calm, got: 0, want: 0.0, seconds: w.second - w.pulses[k].since, score: 0.0 })
+            },
+        }
+    }
+    w.second = w.second + 1
+    let slot = w.second % SPAN
+    w.all[slot] = 0
+    for k in 0..w.pulses.len() { w.ring[k * SPAN + slot] = 0u32 }
+    out.sort_by() { a, b => b.score.cmp(a.score) }
+    out
+}
+
+priv fn clock() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let t = try { std.time.local(now)? } catch { _ => std.time.utc(now) }
+    std.time.format_civil(t, "%H:%M:%S")
+}
+
+/// At most this many lines for one piece of news.
+priv const TELL: u64 = 12
+
+/// Says that kinds never seen before came.
+priv fn tell_news(mut out: std.bytes.Bytes, w: Watch, news: Vec<u64>, color: bool) needs { std.sys.Clock } {
+    out.push_str(clock())
+    paint(mut out, color, "1;31", if news.len() == 1 { "  new, never seen before" } else { "  new, ${commas(news.len())} kinds never seen before" })
+    out.push_byte(10)
+    for i in 0..news.len() {
+        if i == TELL { out.push_str("  and ${commas(news.len() - TELL)} more\n"); break }
+        out.push_str("  ")
+        paint(mut out, color, "2", commas(w.pulses[news[i]].line))
+        out.push_str("  ")
+        out.push_bytes(w.pulses[news[i]].text.view_of())
+        out.push_byte(10)
+    }
+}
+
+/// Says what changed in the second that just ended.
+priv fn tell_changes(mut out: std.bytes.Bytes, w: Watch, changes: Vec<Change>, color: bool) needs { std.sys.Clock } {
+    let states = [State.High, State.Low]
+    for s in 0u64..2 {
+        let some: Vec<Change> = []
+        for i in 0..changes.len() {
+            let c = changes[i]
+            if (c.state is State.High && s == 0) || (c.state is State.Low && s == 1) { some.push(c) }
+        }
+        if some.len() == 0 { continue }
+        out.push_str(clock())
+        paint(mut out, color, if states[s] is State.High { "1;31" } else { "1;33" }, if s == 0 { "  far more often: ${plural(some.len(), "kind")}" } else { "  gone quiet: ${plural(some.len(), "kind")}" })
+        out.push_byte(10)
+        for i in 0..some.len() {
+            if i == TELL { out.push_str("  and ${commas(some.len() - TELL)} more\n"); break }
+            let c = some[i]
+            out.push_str("  ")
+            paint(mut out, color, "33", "x${commas(c.got)} in ${c.seconds} s, usually ${commas((c.want + 0.5).to_u64())}")
+            out.push_str("  ")
+            out.push_bytes(w.pulses[c.kind].text.view_of())
+            out.push_byte(10)
+        }
+    }
+    let calm = 0u64
+    let longest = 0u64
+    for i in 0..changes.len() {
+        if changes[i].state is State.Calm { calm = calm + 1; if changes[i].seconds > longest { longest = changes[i].seconds } }
+    }
+    if calm > 0 {
+        out.push_str(clock())
+        paint(mut out, color, "1;32", "  back to normal: ${plural(calm, "kind")}, after ${longest} s")
+        out.push_byte(10)
+    }
+}
+
+/// The part of the screen that is drawn again and again: the kinds that move most, and the totals.
+priv struct Screen { on: bool, height: u64, cols: u64, rows: u64 }
+
+priv fn draw(mut out: std.bytes.Bytes, mut s: Screen, w: Watch, news_at: u64) {
+    let order: Vec<Change> = []
+    let flow = w.whole(NONE, 5).to_f64()
+    for k in 0..w.pulses.len() {
+        let got = w.whole(k, 5)
+        if w.pulses[k].state is State.Calm && (got == 0 || w.pulses[k].group != NONE) { continue }
+        let all = w.pulses[k].count.to_f64()
+        let due = all * flow / w.lines.to_f64()
+        let score = if due > 0.0 { ratio(got.to_f64(), all, due) } else { 0.0 }
+        order.push(Change { kind: k, state: w.pulses[k].state, got, want: due, seconds: 5, score })
+    }
+    order.sort_by() { a, b => if a.score != b.score { b.score.cmp(a.score) } else { b.got.cmp(a.got) } }
+    let room = if s.rows > 24 { 12u64 } else { s.rows / 2 }
+    out.push_str("\n\x1b[2m${plural(w.lines, "line")}   ${plural(w.real, "kind")}   ${commas(w.whole(NONE, 3) / 3)} a second   \x1b[0m")
+    if !w.settled() { out.push_str("\x1b[33mstill learning what is normal\x1b[0m") } else {
+        out.push_str(if news_at == std.u64.MAX { "\x1b[32mnothing new\x1b[0m" } else { "\x1b[31mlast news ${w.second - news_at} s ago\x1b[0m" })
+    }
+    out.push_byte(10)
+    let n = 0u64
+    for i in 0..order.len() {
+        if n + 2 >= room { break }
+        let o = order[i]
+        let color = match o.state { .High => "31", .Low => "33", .Calm => "2" }
+        out.push_str("\x1b[${color}m")
+        let top = 1.0f64
+        for j in 0u64..24 { let v = w.ring[o.kind * SPAN + (w.second + SPAN - 24 + j) % SPAN].to_f64(); if v > top { top = v } }
+        for j in 0u64..24 {
+            let slot = w.second + SPAN - 24 + j
+            let v = if slot >= SPAN { w.ring[o.kind * SPAN + slot % SPAN].to_f64() } else { 0.0 }
+            bar(mut out, v / top)
+        }
+        let rate = commas(o.got / 5)
+        for _ in rate.len()..9 { out.push_byte(32) }
+        out.push_str("${rate}/s  ")
+        let text = std.bytes.Bytes.new()
+        // a code is news because of its number, so its line keeps the numbers
+        if w.pulses[o.kind].group == NONE { write_kind(mut text, w.pulses[o.kind].text.view_of(), 0) } else { text.push_bytes(w.pulses[o.kind].text.view_of()) }
+        let most = if s.cols > 40 { s.cols - 40 } else { 10u64 }
+        write_line(mut out, text.view_of()[0..if text.len() < most { text.len() } else { most }], 0, most)
+        out.push_str("\x1b[0m\n")
+        n = n + 1
+    }
+    s.height = n + 2
+}
+
+priv fn ino(fd: i32) -> u64 needs { std.os.Libc } {
+    let st = std.sys.CStat { words: [0; 18] }
+    try { let _ = std.os.Libc.fstat(fd, mut st)?; std.sys.stat_ino(st) } catch { std.os.Errno { .. } => 0u64 }
+}
+
+priv fn size_of(fd: i32) -> u64 needs { std.os.Libc } {
+    let st = std.sys.CStat { words: [0; 18] }
+    try { let _ = std.os.Libc.fstat(fd, mut st)?; std.sys.stat_size(st).to_u64() } catch { std.os.Errno { .. } => 0u64 }
+}
+
+/// The descriptor is a plain number here: it is held for as long as the program runs.
+priv fn open_raw(path: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.into_raw(std.os.open(path, std.os.O_RDONLY, 0u32)?)
+}
+
+priv fn close_raw(fd: i32) needs { std.os.Libc } {
+    try { std.os.close(std.os.from_raw(fd))? } catch { std.os.Errno { .. } => {} }
+}
+
+/// One step of the output: news scrolls away above, the live part stays below.
+priv fn show(mut s: Screen, w: Watch, news: std.bytes.Bytes, news_at: u64, redraw: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !s.on {
+        if news.len() > 0 { std.sys.Stdio.write_out(news)? }
+        return
+    }
+    if news.len() == 0 && !redraw { return }
+    let out = std.bytes.Bytes.new()
+    if s.height > 0 { out.push_str("\x1b[${s.height}A") }
+    out.push_str("\r\x1b[J")
+    out.push_bytes(news.view_of())
+    draw(mut out, mut s, w, news_at)
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Reads what is new in the log, up to the last newline, into `into`, which may hold the start of a line.
+priv fn read_more(fd: i32, stdin: bool, mut at: u64, mut into: std.bytes.Bytes, mut chunk: Vec<u8>) -> bool needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if stdin { return std.sys.Stdio.read_in(mut into)? > 0 }
+    let n = try { std.os.Libc.pread(fd, mut chunk, at.to_i64())?.to_u64() } catch { std.os.Errno { .. } => 0u64 }
+    into.push_bytes(chunk.view_of()[0..n])
+    at = at + n
+    n > 0
+}
+
+/// Watches `path` until it is stopped, or until the end of standard input.
+pub fn follow(path: str, color: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let stdin = path.eq("-")
+    let fd = if stdin { 0i32 } else { open_raw(path)? }
+    let w = Watch.learn([], Log { kinds: [], real: 0, codes: [], lines: 0, cuts: [], sizes: [], hits: [] })
+    let at = 0u64
+    if !stdin && size_of(fd) > 0 {
+        let map = open(path)?
+        let whole = map.view_of()
+        at = whole.len
+        while at > 0 && whole[at - 1] != 10 { at = at - 1 }
+        let log = fold(whole[0..at])
+        w = Watch.learn(whole[0..at], log)
+        shut(move map)
+    }
+    let screen = Screen { on: color, height: 0, cols: 100, rows: 30 }
+    let news_at = std.u64.MAX
+    let silent = 0u64
+    let next = std.sys.Clock.now() + 1_000_000_000
+    let buffer = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(1 << 22, 0u8)
+    loop {
+        if screen.on {
+            let stdout = std.os.from_raw(1)
+            let size = try { std.sys.Tty.winsize(stdout)? } catch { _ => std.sys.Winsize { rows: 30, cols: 100, x_pixels: 0, y_pixels: 0 } }
+            let _ = std.os.into_raw(move stdout)
+            screen.cols = size.cols.to_u64()
+            screen.rows = size.rows.to_u64()
+        }
+        let more = read_more(fd, stdin, mut at, mut buffer, mut chunk)?
+        let news = std.bytes.Bytes.new()
+        let end = buffer.len()
+        while end > 0 && buffer.byte(end - 1) != 10 { end = end - 1 }
+        if end > 0 {
+            let fresh = w.feed(buffer.view_of()[0..end])
+            buffer.consume(end)
+            if fresh.len() > 0 { tell_news(mut news, w, fresh, color); news_at = w.second }
+        }
+        if stdin && !more { show(mut screen, w, news, news_at, true)?; break }
+        let now = std.sys.Clock.now()
+        let redraw = false
+        while now >= next {
+            next = next + 1_000_000_000
+            redraw = true
+            if !stdin {
+                if w.flow(1) == 0 { silent = silent + 1 } else {
+                    if silent >= 10 { news.push_str(clock()); paint(mut news, color, "1;32", "  the log goes on, after ${silent} s of nothing"); news.push_byte(10) }
+                    silent = 0
+                }
+                if silent == 10 && w.flow(SPAN - 1) >= 100 {
+                    news.push_str(clock())
+                    paint(mut news, color, "1;33", "  the log has stopped: no line for 10 s")
+                    news.push_byte(10)
+                    news_at = w.second
+                }
+            }
+            let changes = w.tick()
+            if changes.len() > 0 { tell_changes(mut news, w, changes, color); news_at = w.second }
+        }
+        show(mut screen, w, news, news_at, redraw)?
+        if !more {
+            std.time.sleep(std.time.millis(50))
+            // a log that was cut short, or moved away and started anew, is read from its beginning
+            if !stdin && size_of(fd) < at { at = 0; buffer = std.bytes.Bytes.new() }
+            if !stdin && redraw {
+                let there = try { open_raw(path)? } catch { std.os.Errno { .. } => fd }
+                if there != fd && ino(there) != ino(fd) {
+                    close_raw(fd)
+                    fd = there
+                    at = 0
+                    buffer = std.bytes.Bytes.new()
+                } else if there != fd { close_raw(there) }
+            }
+        }
+    }
+    if !stdin { close_raw(fd) }
+}

@@ -1,0 +1,78 @@
+/// The live view, second by second, on made-up traffic: no clock, no file.
+namespace tourniquet
+
+/// One second of traffic: 1,000 lines of three kinds, and `n` lines of `extra`.
+priv fn second(mut w: Watch, n: u64, extra: str) -> Vec<u64> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..1000 {
+        if i % 10 == 9 { out.push_str("heartbeat ${i}\n") }
+        else if i % 2 == 0 { out.push_str("GET /a${i} 200 ok\n") }
+        else { out.push_str("job ${i} done\n") }
+    }
+    for i in 0..n { out.push_str("${extra} ${i}\n") }
+    w.feed(out.view_of())
+}
+
+priv fn empty() -> Watch { Watch.learn([], Log { kinds: [], real: 0, codes: [], lines: 0, cuts: [], sizes: [], hits: [] }) }
+
+priv fn how_many(c: Vec<Change>, high: bool, low: bool) -> u64 {
+    let n = 0u64
+    for i in 0..c.len() {
+        match c[i].state {
+            .High => if high { n = n + 1 },
+            .Low => if low { n = n + 1 },
+            .Calm => if !high && !low { n = n + 1 },
+        }
+    }
+    n
+}
+
+test "calm traffic is no news, a kind never seen before is" {
+    let w = empty()
+    for _ in 0u64..20 {
+        assert second(mut w, 0, "").len() == 0
+        assert w.tick().len() == 0
+    }
+    assert second(mut w, 1, "out of memory").len() == 1
+    assert w.lines == 21001
+}
+
+test "a spike is told once, and so is its end" {
+    let w = empty()
+    for _ in 0u64..20 { let _ = second(mut w, 1, "retry"); assert w.tick().len() == 0 }
+    let _ = second(mut w, 200, "retry")
+    let up = w.tick()
+    assert up.len() == 1 && up[0].state is State.High && up[0].got >= 200
+    let more = 0u64
+    let calm = 0u64
+    for _ in 0u64..10 {
+        let _ = second(mut w, 1, "retry")
+        let c = w.tick()
+        more = more + how_many(c, true, true)
+        calm = calm + how_many(c, false, false)
+    }
+    assert more == 0 && calm == 1
+}
+
+test "a kind that stops is told once" {
+    let w = empty()
+    for _ in 0u64..20 { let _ = second(mut w, 30, "ping"); assert w.tick().len() == 0 }
+    let told = 0u64
+    for _ in 0u64..12 { let _ = second(mut w, 0, ""); told = told + how_many(w.tick(), false, true) }
+    assert told == 1
+}
+
+test "a new status in a line that is well known is news" {
+    let w = empty()
+    for _ in 0u64..5 { let _ = second(mut w, 0, ""); let _ = w.tick() }
+    let line = std.bytes.of_str("GET /a7 502 ok\n")
+    assert w.feed(line.view_of()).len() == 1
+}
+
+test "the rate on the screen counts whole seconds only" {
+    let w = empty()
+    for _ in 0u64..6 { let _ = second(mut w, 0, ""); let _ = w.tick() }
+    assert w.whole(NONE, 3) == 3000
+    let _ = second(mut w, 0, "")
+    assert w.whole(NONE, 3) == 3000 && w.flow(1) == 1000
+}

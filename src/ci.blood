@@ -1,0 +1,136 @@
+/// `tourniquet ci`: fetches the log of each failed job of a GitHub Actions run and the logs of the same job
+/// in the last good runs, through `gh`, and reports what is new. It only reads.
+namespace tourniquet
+
+/// How many good runs to compare with, and how many failed jobs to report.
+priv const LEARN: u64 = 3
+priv const JOBS_MOST: u64 = 5
+
+struct Hub { base: str, dir: str }
+
+/// Asks `gh api PATH` and keeps the answer in `file`. False when it refused.
+priv fn Hub.fetch(h: Hub, path: str, pick: str, file: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(file, [])?   // made first, so that only this user can read it
+    let cmd = std.sys.command("gh")
+    cmd.args.push("api")
+    cmd.args.push("${h.base}/${path}")
+    if pick.len() > 0 { cmd.args.push("--jq"); cmd.args.push(pick.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: file.clone() }, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    let done = std.sys.IoChild.wait(move child)?
+    match done { .Code { code } => code == 0, _ => false }
+}
+
+/// The answer as lines of fields.
+priv fn Hub.ask(h: Hub, path: str, pick: str) -> Option<Vec<Vec<str>>> needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${h.dir}/answer"
+    if !h.fetch(path, pick, file)? { return .None }
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => "" }
+    let out: Vec<Vec<str>> = []
+    for l in std.text.lines(text) { if l.len() > 0 { out.push(std.text.split(l, "\t")) } }
+    .Some(out)
+}
+
+/// The log of job `id`, without the time GitHub writes before every line. Kept, as it never changes.
+priv fn Hub.log_of(h: Hub, id: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${h.dir}/${id}.log"
+    if !(std.sys.Fs.exists(file) ?? false) {
+        let part = "${file}.part"
+        if h.fetch("actions/jobs/${id}/logs", "", part)? { std.sys.Fs.rename(part, file)? } else { std.sys.Fs.remove(part)? }
+    }
+    let raw = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(file, mut raw)? } catch { _ => {} }
+    let bare = unstamp(raw.view_of())
+    match clean(bare.view_of()) { .Some(c) => c, .None => bare }
+}
+
+/// `2026-12-30T06:43:11.1234567Z ` in front of a line, or 0.
+priv fn stamp(line: [u8]) -> u64 {
+    if line.len < 21 || line[4] != 45 || line[7] != 45 || line[10] != 84 || line[13] != 58 { return 0 }
+    for i in 19..(if line.len < 34 { line.len } else { 34u64 }) { if line[i] == 90 { return if i + 1 < line.len && line[i + 1] == 32 { i + 2 } else { i + 1 } } }
+    0
+}
+
+pub fn unstamp(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    let p = if starts(data, [239u8, 187u8, 191u8]) { 3u64 } else { 0u64 }
+    while p < data.len {
+        let end = line_end(data, p)
+        let line = data[p..end]
+        out.push_bytes(line[stamp(line)..line.len])
+        out.push_byte(10)
+        p = end + 1
+    }
+    out
+}
+
+/// The number of the run in an address such as `https://github.com/o/r/actions/runs/123/job/456`, and
+/// the part that names the repository.
+pub fn run_in(what: str) -> (str, str) {
+    let host = "github.com/"
+    let mark = "/actions/runs/"
+    let at = what.find(mark) ?? { return ("", "") }
+    let from = what.find(host) ?? { return ("", "") }
+    if from + host.len() > at { return ("", "") }
+    let end = at + mark.len()
+    while end < what.len() && what.byte(end) >= 48 && what.byte(end) <= 57 { end = end + 1 }
+    (what[at + mark.len()..end].clone(), what[from + host.len()..at].clone())
+}
+
+priv fn branch() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("branch")
+    cmd.args.push("--show-current")
+    try { std.sys.Process.run(cmd)?.stdout.trim().clone() } catch { _ => "" }
+}
+
+pub fn ci(what: str, style: Style) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (id, repo) = run_in(what)
+    if what.len() > 0 && id.len() == 0 { std.sys.Stdio.eprintln("tourniquet: give the address of a run on GitHub, or nothing for this branch"); return 2 }
+    let h = Hub { base: if repo.len() > 0 { "repos/${repo}" } else { "repos/{owner}/{repo}" }, dir: "${here()}/github" }
+    make_shelf(h.dir)?
+    let shape = "\"\\(.id)\\t\\(.workflow_id)\\t\\(.run_number)\\t\\(.head_sha[0:7])\\t\\(.name)\""
+    let on = if id.len() > 0 { "" } else { branch() }
+    // the newest finished run of each workflow, if it failed
+    let runs = if id.len() > 0 { h.ask("actions/runs/${id}", shape)? } else {
+        h.ask("actions/runs?branch=${on}&status=completed&per_page=50", "[.workflow_runs|group_by(.workflow_id)[]|max_by(.run_number)|select(.conclusion==\"failure\")]|.[]|${shape}")?
+    }
+    let rows = match runs { .Some(r) => r, .None => {
+        std.sys.Stdio.eprintln("tourniquet: gh couldn't read this repository's runs. Is `gh auth status` fine, and is this folder a clone of it?")
+        return 2
+    } }
+    let out = std.bytes.Bytes.new()
+    if rows.len() == 0 { out.push_str("no failed check on ${on}\n"); std.sys.Stdio.write_out(out)?; return 0 }
+    let told = 0u64
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.len() < 5 { continue }
+        let bad = h.ask("actions/runs/${r[0]}/jobs?per_page=100", ".jobs[]|select(.conclusion==\"failure\")|\"\\(.id)\\t\\(.name)\"")? ?? []
+        let good: Vec<Vec<str>> = []
+        let ids = h.ask("actions/workflows/${r[1]}/runs?status=success&per_page=${LEARN}", ".workflow_runs[]|\"\\(.id)\"")? ?? []
+        for j in 0..ids.len() {
+            let more = h.ask("actions/runs/${ids[j][0]}/jobs?per_page=100", ".jobs[]|select(.conclusion==\"success\")|\"\\(.id)\\t\\(.name)\"")? ?? []
+            for k in 0..more.len() { good.push(more[k].clone()) }
+        }
+        for j in 0..bad.len() {
+            if told == JOBS_MOST { out.push_str("\nand ${plural(bad.len() - j, "more failed job")} of ${r[4]}\n"); break }
+            told = told + 1
+            let known = Memory.new()
+            for k in 0..good.len() {
+                if !good[k][1].eq(bad[j][1]) { continue }
+                let text = h.log_of(good[k][0])?
+                if text.len() > 0 { known.learn(text.view_of(), fold(text.view_of())) }
+            }
+            let text = h.log_of(bad[j][0])?
+            let data = text.view_of()
+            let log = fold(data)
+            if out.len() > 0 { out.push_byte(10) }
+            paint(mut out, style.color, "1;31", "${r[4]}: ${bad[j][1]} failed on GitHub")
+            out.push_str(", run ${r[2]} at ${r[3]}, ${plural(log.lines, "line")}")
+            let sense = Sense.new(known)
+            write_failed(mut out, known, sense, "", Memory.new(), unknown(known, sense, data, log), data, log, style)
+            out.push_str("\nthe whole log: ${h.dir}/${bad[j][0]}.log\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    1
+}

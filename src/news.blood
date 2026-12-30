@@ -1,0 +1,382 @@
+/// Which lines are new. A memory has every kind of line that the good runs of a command have printed. The
+/// kinds of a failed run that are not in it are new. When there are more of those than the report may
+/// have, the ones that look most like the reason are kept.
+namespace tourniquet
+
+/// One kind that some good run had: in how many of them, the last of them, and where its text stands.
+@derive(Copy)
+pub struct Known { hash: u64, runs: u64, last: u64, from: u64, to: u64 }
+
+pub struct Memory {
+    /// How many good runs are in it.
+    runs: u64,
+    /// In the order they were first seen.
+    rows: Vec<Known>,
+    text: std.bytes.Bytes,
+    place: Table,
+}
+
+/// First line of a memory file. The number changes when the rule or the hash does.
+priv const HEAD: str = "tourniquet memory 1, good runs: "
+/// Longest text kept of a line.
+priv const TEXT_MOST: u64 = 400
+/// Past this many kinds, those that the last `STALE` runs didn't have are dropped.
+priv const KINDS_MOST: u64 = 200_000
+priv const STALE: u64 = 20
+
+pub fn Memory.new() -> Memory {
+    Memory { runs: 0, rows: [], text: std.bytes.Bytes.new(), place: Table.new(1024) }
+}
+
+priv fn Memory.push(mut m: Memory, hash: u64, runs: u64, last: u64, line: [u8]) {
+    let from = m.text.len()
+    m.text.push_bytes(if line.len > TEXT_MOST { line[0..TEXT_MOST] } else { line })
+    m.place.add(hash, 1, m.rows.len(), 0, 0)
+    m.rows.push(Known { hash, runs, last, from, to: m.text.len() })
+}
+
+/// The decimal number at `p`, and `p` moved past it and the byte after it.
+@overflow(wrap)
+priv fn take_number(data: [u8], mut p: u64) -> u64 {
+    let n = 0u64
+    while p < data.len && data[p] >= 48 && data[p] <= 57 { n = n * 10 + (data[p] - 48).to_u64(); p = p + 1 }
+    p = p + 1
+    n
+}
+
+/// Reads what `write` wrote. A file it doesn't know gives an empty memory.
+pub fn Memory.read(data: [u8]) -> Memory {
+    let m = Memory.new()
+    let head = std.bytes.of_str(HEAD)
+    if !starts(data, head.view_of()) { return m }
+    let p = head.len()
+    m.runs = take_number(data, mut p)
+    while p < data.len {
+        let end = line_end(data, p)
+        let hash = take_number(data, mut p)
+        let runs = take_number(data, mut p)
+        let last = take_number(data, mut p)
+        if p <= end && runs > 0 && m.place.find(hash).count == 0 { m.push(hash, runs, last, data[p..end]) }
+        p = end + 1
+    }
+    m
+}
+
+pub fn Memory.write(m: Memory, mut out: std.bytes.Bytes) {
+    out.push_str("${HEAD}${m.runs}\n")
+    let drop = m.rows.len() > KINDS_MOST
+    for i in 0..m.rows.len() {
+        let k = m.rows[i]
+        if drop && k.last + STALE < m.runs { continue }
+        out.push_str("${k.hash} ${k.runs} ${k.last} ")
+        out.push_bytes(m.text.view_of()[k.from..k.to])
+        out.push_byte(10)
+    }
+}
+
+/// One more run: every kind of `log` was in it.
+pub fn Memory.learn(mut m: Memory, data: [u8], log: Log) {
+    m.runs = m.runs + 1
+    for i in 0..log.real { m.meet(data, log.kinds[i].hash, log.kinds[i].at) }
+}
+
+/// The kind `hash`, whose line stands at `at`, was in the run that `runs` counted last.
+pub fn Memory.meet(mut m: Memory, data: [u8], hash: u64, at: u64) {
+    let p = m.place.find(hash)
+    if p.count > 0 {
+        if m.rows[p.at].last == m.runs { return }
+        m.rows[p.at].runs = m.rows[p.at].runs + 1
+        m.rows[p.at].last = m.runs
+        return
+    }
+    m.push(hash, 1, m.runs, data[at..line_end(data, at)])
+}
+
+pub fn Memory.has(m: Memory, hash: u64) -> bool { m.place.find(hash).count > 0 }
+
+pub fn starts(data: [u8], with: [u8]) -> bool {
+    if data.len < with.len { return false }
+    for i in 0..with.len { if data[i] != with[i] { return false } }
+    true
+}
+
+/// Where `what` first stands in `data`, or `data.len`.
+pub fn find_in(data: [u8], what: [u8]) -> u64 {
+    let i = 0u64
+    while i + what.len <= data.len {
+        if data[i] == what[0] && starts(data[i..data.len], what) { return i }
+        i = i + 1
+    }
+    data.len
+}
+
+/// Terminal output as a file should have it: no colours, and of a line that was drawn over and over
+/// only the last state. Nothing when there is nothing to clean.
+pub fn clean(raw: [u8]) -> Option<std.bytes.Bytes> {
+    let dirty = false
+    let esc = std.simd.u8x32.splat(27u8)
+    let cr = std.simd.u8x32.splat(13u8)
+    let p = 0u64
+    while p + 32 <= raw.len && !dirty {
+        let v = std.simd.u8x32.load(raw, p)
+        dirty = ((v == esc) | (v == cr)).bitmask() != 0
+        p = p + 32
+    }
+    while p < raw.len && !dirty { dirty = raw[p] == 27 || raw[p] == 13; p = p + 1 }
+    if !dirty { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let line = 0u64
+    let back = false
+    let i = 0u64
+    while i < raw.len {
+        let b = raw[i]
+        if b == 27 {
+            i = i + 1
+            if i < raw.len && raw[i] == 91 {
+                i = i + 1
+                while i < raw.len && (raw[i] < 64 || raw[i] > 126) && raw[i] != 10 { i = i + 1 }
+                if i < raw.len && raw[i] == 10 { continue }
+            } else if i + 1 < raw.len && (raw[i] == 40 || raw[i] == 41) {
+                i = i + 1
+            } else if i < raw.len && raw[i] == 93 {
+                while i < raw.len && raw[i] != 7 && raw[i] != 27 && raw[i] != 10 { i = i + 1 }
+                if i < raw.len && raw[i] == 10 { continue }
+                if i < raw.len && raw[i] == 27 { i = i + 1 }
+            }
+            i = i + 1
+            continue
+        }
+        if b == 13 { back = true; i = i + 1; continue }
+        if b == 10 {
+            out.push_byte(10)
+            line = out.len()
+            back = false
+        } else {
+            if back { out.truncate(line); back = false }
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    .Some(out)
+}
+
+// ---- which of the new lines look like the reason ----
+
+priv const TROUBLE: str = "error errors fail failed fails failing failure failures panic panicked fatal exception exceptions traceback assert asserts assertion expected unexpected received got want undefined cannot unable refused denied timeout killed abort aborted segmentation segfault dumped invalid missing mismatch unresolved undeclared leak leaked race warning deprecated conflict"
+/// Phrases of two or three words that mean trouble.
+priv const PHRASES: [str; 9] = ["not found", "no such", "timed out", "could not", "can't", "couldn't", "not ok", "does not", "deadline exceeded"]
+priv const VERDICTS: str = "not pass passed fail failed failure error errors skipped total success succeeded"
+/// How a line begins that a test tool or a compiler prints to name the problem, in lower case.
+priv const OPENINGS: [str; 14] = ["--- fail", "fail", "[fail", "panic", "fatal", "e   ", "error", "[error", "not ok", "✗", "✕", "✘", "×", "●"]
+priv const INSIDE: [str; 4] = [": error", ": fatal error", "[failed]", "_test.go:"]
+
+/// What `Sense.weigh` finds in one line.
+@derive(Copy)
+pub struct Look {
+    score: f64,
+    /// A test tool or a compiler names the problem here.
+    strong: bool,
+    /// Which of the ways to begin it was, so that twenty `FAIL file` don't push out one `Expected: 5`.
+    tool: u64,
+    /// Has at least one word or number.
+    says: bool,
+    /// The first three words. Lines that share them are of one family.
+    family: u64,
+    /// The first two that are no verdict: `test pays ... ok` and `test pays ... FAILED` are about the same.
+    about: u64,
+    first: u64,
+}
+
+/// The words that the good runs used, and the words of trouble.
+pub struct Sense { trouble: Table, usual: Table }
+
+@overflow(wrap)
+priv fn word_hash(low: [u8]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for i in 0..low.len { h = (h ^ low[i].to_u64()) * 0x100_0000_01b3u64 }
+    if h == 0 { 1u64 } else { h ^ (h >> 29) }
+}
+
+priv fn letter(b: u8) -> bool { (b >= 97 && b <= 122) || b == 95 || (b >= 48 && b <= 57) }
+
+priv fn lower(line: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(line.len)
+    for i in 0..line.len { out.push_byte(if line[i] >= 65 && line[i] <= 90 { line[i] + 32 } else { line[i] }) }
+    out
+}
+
+/// The words of `low`, as spans.
+priv fn words(low: [u8]) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let p = 0u64
+    while p < low.len {
+        if !letter(low[p]) { p = p + 1; continue }
+        let from = p
+        while p < low.len && letter(low[p]) { p = p + 1 }
+        out.push(Tile { lo: from, hi: p })
+    }
+    out
+}
+
+pub fn Sense.new(m: Memory) -> Sense {
+    let s = Sense { trouble: Table.new(1024), usual: Table.new(1024) }
+    let list = std.bytes.of_str(TROUBLE)
+    let spans = words(list.view_of())
+    for i in 0..spans.len() { s.trouble.add(word_hash(list.view_of()[spans[i].lo..spans[i].hi]), 1, 0, 0, 0) }
+    let low = lower(m.text.view_of())
+    let all = words(low.view_of())
+    for i in 0..all.len() { s.usual.add(word_hash(low.view_of()[all[i].lo..all[i].hi]), 1, 0, 0, 0) }
+    s
+}
+
+priv fn ends(word: [u8], with: str) -> bool {
+    let w = std.bytes.of_str(with)
+    word.len >= w.len() && starts(word[word.len - w.len()..word.len], w.view_of())
+}
+
+/// How much a new line looks like the reason. A line that starts with the error word of a test tool or a
+/// compiler counts most, then words of trouble anywhere, then words that no good run ever used. A
+/// step of a stack trace counts less.
+pub fn Sense.weigh(s: Sense, line: [u8]) -> Look {
+    let low = lower(if line.len > TEXT_MOST { line[0..TEXT_MOST] } else { line })
+    let l = low.view_of()
+    let from = 0u64
+    while from < l.len && l[from] <= 32 { from = from + 1 }
+    let body = l[from..l.len]
+    let score: f64 = if line.len > TEXT_MOST { -1.0 } else { 0.0 }
+
+    let strong = false
+    let trouble = false
+    let tool = 0u64
+    for i in 0..OPENINGS.len { let o = std.bytes.of_str(OPENINGS[i]); if !strong && starts(body, o.view_of()) { strong = true; tool = i + 1 } }
+    for i in 0..INSIDE.len { let o = std.bytes.of_str(INSIDE[i]); if !strong && find_in(body, o.view_of()) < body.len { strong = true; tool = i + 20 } }
+    for i in 0..PHRASES.len { let o = std.bytes.of_str(PHRASES[i]); if find_in(body, o.view_of()) < body.len { trouble = true } }
+
+    let spans = words(body)
+    let odd = 0u64
+    let met = Table.new(64)
+    let family = 0u64
+    let about = 0u64
+    let first = 0u64
+    let named = 0u64
+    let said = 0u64
+    for i in 0..spans.len() {
+        let w = body[spans[i].lo..spans[i].hi]
+        let h = word_hash(w)
+        if s.trouble.find(h).count > 0 { trouble = true }
+        // TypeError, IOException, and `TypeError: ` at the start of the line
+        if find_in(w, [95u8]) == w.len && (ends(w, "error") || ends(w, "exception") || ends(w, "failure")) {
+            trouble = true
+            if spans[i].hi < body.len && body[spans[i].hi] == 58 && find_in(body[0..spans[i].hi], [32u8]) == spans[i].hi { strong = true }
+        }
+        if w.len < 3 { continue }
+        let number = false
+        for j in 0..w.len { if w[j] >= 48 && w[j] <= 57 { number = true } }
+        if number { continue }
+        if named < 3 { named = named + 1; family = h ^ (family.rotate_left(7)) }
+        if said < 2 && !listed(VERDICTS, text(body, spans[i])) { if said == 0 { first = h }; said = said + 1; about = h ^ (about.rotate_left(9)) }
+        if s.usual.find(h).count == 0 && met.find(h).count == 0 { odd = odd + 1; met.add(h, 1, 0, 0, 0) }
+    }
+    if strong { score = score + 4.0 }
+    if trouble { score = score + 3.0 }
+    score = score + if odd > 4 { 2.0 } else { odd.to_f64() * 0.5 }
+    if step(body) { score = score - 3.0 }
+    if fine(body) { score = -3.0; strong = false }
+    Look { score, strong, tool, says: spans.len() > 0, family, about, first }
+}
+
+/// Whether a line says that something went well: `test_error_page ... ok`, `✓ fails without a key`.
+priv fn fine(body: [u8]) -> bool {
+    let end = body.len
+    while end > 0 && body[end - 1] <= 32 { end = end - 1 }
+    let firsts: [str; 8] = ["ok ", "pass ", "[ok]", "--- pass", "=== run", "✓", "✔", "√"]
+    let lasts: [str; 5] = ["... ok", " ok", " passed", " pass", "...ok"]
+    for i in 0..firsts.len { let o = std.bytes.of_str(firsts[i]); if starts(body, o.view_of()) { return true } }
+    for i in 0..lasts.len { if ends(body[0..end], lasts[i]) { return true } }
+    false
+}
+
+/// Whether a line is a step of a stack trace.
+priv fn step(body: [u8]) -> bool {
+    let marks: [str; 5] = ["at ", "file \"", "created by ", "goroutine ", "/"]
+    for i in 0..marks.len { let o = std.bytes.of_str(marks[i]); if starts(body, o.view_of()) { return true } }
+    let plus = std.bytes.of_str("+0x")
+    if find_in(body, plus.view_of()) < body.len { return true }
+    // name(arguments) and nothing else
+    body.len > 2 && body[body.len - 1] == 41 && find_in(body, [40u8]) < find_in(body, [32u8]) && letter(body[0])
+}
+
+/// A kind that no good run had.
+@derive(Copy)
+pub struct Fresh { hash: u64, count: u64, line: u64, at: u64, look: Look }
+
+priv fn blank(data: [u8], at: u64) -> bool {
+    let end = line_end(data, at)
+    for i in at..end { if data[i] > 32 { return false } }
+    true
+}
+
+/// The kinds of `log` that `m` doesn't have, in the order they came, each weighed. A line without a
+/// word, such as the `^` under a mistake, only counts right behind another new line.
+pub fn unknown(m: Memory, sense: Sense, data: [u8], log: Log) -> Vec<Fresh> {
+    let out: Vec<Fresh> = []
+    for i in 0..log.real {
+        let k = log.kinds[i]
+        if m.has(k.hash) || blank(data, k.at) { continue }
+        let look = sense.weigh(data[k.at..line_end(data, k.at)])
+        if !look.says && !look.strong && (out.len() == 0 || out[out.len() - 1].line + 1 < k.line) { continue }
+        out.push(Fresh { hash: k.hash, count: k.count, line: k.line, at: k.at, look })
+    }
+    out
+}
+
+/// How much a line loses per line of distance from a stronger one beside it.
+priv const NEAR: f64 = 1.5
+
+/// This many similar lines keep their full score. Each one after that loses some.
+priv const ALIKE: u64 = 3
+/// The loss for each further one: for a line where a tool names a problem, and for any other line.
+priv const BACK: f64 = 1.0
+priv const BACK_PLAIN: f64 = 2.0
+/// Only this many of the best are looked at when the report is put together.
+priv const BEST: u64 = 400
+
+/// At most `room` of the new lines, in the order they came: those that look most like the reason, and
+/// the lines right beside them.
+pub fn pick(all: Vec<Fresh>, room: u64) -> Vec<Fresh> {
+    if all.len() <= room { return all.clone() }
+    let lit: Vec<Fresh> = []
+    for i in 0..all.len() {
+        let f = all[i]
+        for j in (if i > 3 { i - 3 } else { 0u64 })..(if i + 4 < all.len() { i + 4 } else { all.len() }) {
+            if !f.look.says { continue }
+            let far = if all[j].line > all[i].line { all[j].line - all[i].line } else { all[i].line - all[j].line }
+            let s = all[j].look.score - NEAR * far.to_f64()
+            if s > f.look.score { f.look.score = s }
+        }
+        lit.push(f)
+    }
+    lit.sort_by() { a, b => if a.look.score != b.look.score { b.look.score.cmp(a.look.score) } else { b.line.cmp(a.line) } }
+    let kept: Vec<Fresh> = []
+    let met = Table.new(256)
+    let used: Vec<bool> = Vec.filled(if lit.len() < BEST { lit.len() } else { BEST }, false)
+    while kept.len() < room {
+        let best = std.u64.MAX
+        let top = -1000000.0
+        for i in 0..used.len() {
+            if used[i] { continue }
+            let l = lit[i].look
+            // the list is sorted, so nothing further down can score higher
+            if l.score <= top { break }
+            let n = met.find(if l.strong { l.tool } else { l.family }).count
+            let s = if n >= ALIKE { l.score - (if l.strong { BACK } else { BACK_PLAIN }) * (n + 1 - ALIKE).to_f64() } else { l.score }
+            if s > top { top = s; best = i }
+        }
+        if best == std.u64.MAX { break }
+        used[best] = true
+        met.add(if lit[best].look.strong { lit[best].look.tool } else { lit[best].look.family }, 1, 0, 0, 0)
+        kept.push(lit[best])
+    }
+    kept.sort_by() { a, b => a.line.cmp(b.line) }
+    kept
+}

@@ -1,0 +1,108 @@
+/// `tourniquet good.log bad.log`: what the bad log has that the good one never had, what it has far
+/// more of, and what went missing. Counts are per line of log, so the two can have any size. With more
+/// than one good log, a line is only new if none of them has it.
+namespace tourniquet
+
+/// A kind whose rate differs. `got` came, `want` would have at the good log's rate.
+@derive(Copy)
+struct Shift { got: u64, want: f64, score: f64, line: u64, at: u64 }
+
+/// How much better two rates explain the counts than one, in nats.
+priv fn two_rates(a: f64, a_lines: f64, b: f64, b_lines: f64) -> f64 {
+    let rate = (a + b) / (a_lines + b_lines)
+    let x = if a > 0.0 { a * std.f64.ln(a / (a_lines * rate)) } else { 0.0 }
+    if b > 0.0 { x + b * std.f64.ln(b / (b_lines * rate)) } else { x }
+}
+
+priv fn write_shifts(mut out: std.bytes.Bytes, data: [u8], title: str, mut rows: Vec<Shift>, room: u64, usual: bool, color: bool) {
+    if rows.len() == 0 { return }
+    rows.sort_by() { a, b => if a.score != b.score { b.score.cmp(a.score) } else { a.line.cmp(b.line) } }
+    let lines: Vec<Row> = []
+    for i in 0..rows.len() {
+        if i == room { break }
+        let r = rows[i]
+        let n = if usual { "x${commas(r.got)}, usually ${commas((r.want + 0.5).to_u64())}" } else { if r.got > 1 { "x${commas(r.got)}" } else { "" } }
+        lines.push(Row { line: r.line, note: n, at: r.at })
+    }
+    lines.sort_by() { a, b => a.line.cmp(b.line) }
+    out.push_byte(10)
+    paint(mut out, color, "1;31", title)
+    out.push_byte(10)
+    write_rows(mut out, data, lines, color)
+    if rows.len() > room { out.push_str("  and ${plural(rows.len() - room, "more kind")}\n") }
+}
+
+/// One kind or code in both logs. A count of 0 means it isn't there.
+@derive(Copy)
+struct Both { old: Kind, new: Kind }
+
+/// Everything in `a` and `b`, matched up by hash.
+priv fn match_up(mut out: Vec<Both>, a: [Kind], b: [Kind], only: Table, all: bool) {
+    let there = Table.new(1024)
+    for i in 0..a.len { there.add(a[i].hash, 1, i, 0, 0) }
+    let seen: Vec<bool> = Vec.filled(a.len, false)
+    let none = Kind { hash: 0, count: 0, at: 0, line: 0, last: 0 }
+    for i in 0..b.len {
+        if !all && only.find(b[i].hash).count == 0 { continue }
+        let p = there.find(b[i].hash)
+        if p.count > 0 { seen[p.at] = true }
+        out.push(Both { old: if p.count > 0 { a[p.at] } else { none }, new: b[i] })
+    }
+    for i in 0..a.len {
+        if seen[i] || (!all && only.find(a[i].hash).count == 0) { continue }
+        out.push(Both { old: a[i], new: none })
+    }
+}
+
+/// The report on `bad`. `known` has the kinds of every good log. `good` is the newest good log, and the
+/// expected counts are taken from that one only.
+pub fn write_diff(mut out: std.bytes.Bytes, known: Memory, good: [u8], old: Log, bad: [u8], new: Log, style: Style) {
+    // which numbers are codes is decided on both logs together
+    let codes = Table.new(1024)
+    for i in 0..old.codes.len() { let k = old.codes[i]; codes.add(k.hash, k.count, k.at, k.line, k.last) }
+    for i in 0..new.codes.len() { let k = new.codes[i]; codes.add(k.hash, k.count, k.at, k.line, k.last) }
+    let few = real_codes(codes.kinds())
+    let only = Table.new(1024)
+    for i in 0..few.len() { only.add(few[i].hash, 1, i, 0, 0) }
+    let rows: Vec<Both> = []
+    match_up(mut rows, old.kinds.view_of()[0..old.real], new.kinds.view_of()[0..new.real], only, true)
+    match_up(mut rows, old.codes.view_of(), new.codes.view_of(), only, false)
+
+    let sense = Sense.new(known)
+    let fresh = unknown(known, sense, bad, new)
+    let told = Table.new(1024)
+    for i in 0..fresh.len() { told.add(fresh[i].at + 1, 1, 0, 0, 0) }
+    let old_lines = old.lines.to_f64()
+    let new_lines = new.lines.to_f64()
+    let more: Vec<Shift> = []
+    let less: Vec<Shift> = []
+    for i in 0..rows.len() {
+        let o = rows[i].old
+        let k = rows[i].new
+        if o.count == 0 {
+            // a code that is new in a line that is not: 502 where there was only 200
+            if !known.has(k.hash) && told.find(k.at + 1).count == 0 && only.find(k.hash).count > 0 {
+                told.add(k.at + 1, 1, 0, 0, 0)
+                fresh.push(Fresh { hash: k.hash, count: k.count, line: k.line, at: k.at, look: Look { score: 3.0, strong: false, tool: 0, says: true, family: k.hash, about: k.hash, first: k.hash } })
+            }
+            continue
+        }
+        let want = o.count.to_f64() * new_lines / old_lines
+        let score = two_rates(k.count.to_f64(), new_lines, o.count.to_f64(), old_lines)
+        if score < COMMON { continue }
+        if k.count.to_f64() >= BURST * want { more.push(Shift { got: k.count, want, score, line: k.line, at: k.at }) }
+        if k.count.to_f64() * BURST <= want { less.push(Shift { got: k.count, want, score, line: o.line, at: o.at }) }
+    }
+    fresh.sort_by() { a, b => a.line.cmp(b.line) }
+    let logs = if known.runs == 1 { "the good log" } else { "${known.runs} good logs" }
+    out.push_str("${plural(new.lines, "line")}, ${plural(new.real, "kind")}. ${commas(fresh.len())} new against ${logs}, ${commas(more.len())} far more often, ${commas(less.len())} far less often\n")
+    if fresh.len() > 0 {
+        let kept = pick(fresh, style.room)
+        out.push_byte(10)
+        paint(mut out, style.color, "1;31", if kept.len() < fresh.len() { "new, the ${kept.len()} that look most like the reason" } else { "new" })
+        out.push_byte(10)
+        write_rows(mut out, bad, rows_of(kept, Memory.new()), style.color)
+    }
+    write_shifts(mut out, bad, "far more often", mut more, style.room / 3 + 1, true, style.color)
+    write_shifts(mut out, good, "far less often (lines from the good log)", mut less, style.room / 3 + 1, true, style.color)
+}

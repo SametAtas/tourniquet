@@ -1,0 +1,79 @@
+/// Learning from good runs, and which of the new lines are shown.
+namespace tourniquet
+
+priv fn lines_of(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+
+priv fn learned(runs: Vec<str>) -> Memory needs { std.tasks.Tasks } {
+    let m = Memory.new()
+    for i in 0..runs.len() { let t = lines_of(runs[i]); m.learn(t.view_of(), fold(t.view_of())) }
+    m
+}
+
+priv fn news_in(m: Memory, text: str, room: u64) -> str needs { std.tasks.Tasks } {
+    let t = lines_of(text)
+    let log = fold(t.view_of())
+    let kept = pick(unknown(m, Sense.new(m), t.view_of(), log), room)
+    let out = std.bytes.Bytes.new()
+    for i in 0..kept.len() { out.push_bytes(t.view_of()[kept[i].at..line_end(t.view_of(), kept[i].at)]); out.push_byte(10) }
+    out.into_str_lossy()
+}
+
+test "only what no good run said is new" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = learned(["ok 1 adds in 12 ms\nok 2 refunds in 3 ms\ndone\n", "ok 1 adds in 9 ms\nok 2 refunds in 4 ms\nwarming up\ndone\n"])
+        assert m.runs == 2
+        assert m.rows.len() == 4
+        assert news_in(m, "warming up\nok 1 adds in 70 ms\nnot ok 2 refunds in 5 ms\ndone\n", 20).eq("not ok 2 refunds in 5 ms\n")
+        assert news_in(m, "ok 1 adds in 70 ms\n\n   \n", 20).eq("")
+    }
+}
+
+test "a memory reads back as it was written" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = learned(["one 1\ntwo\n", "one 2\nthree 3\n"])
+        let out = std.bytes.Bytes.new()
+        m.write(mut out)
+        let back = Memory.read(out.view_of())
+        assert back.runs == 2
+        assert back.rows.len() == 3
+        assert back.rows[0].runs == 2
+        assert back.rows[1].last == 1
+        let again = std.bytes.Bytes.new()
+        back.write(mut again)
+        assert again.view_of().eq(out.view_of())
+        assert Memory.read(std.bytes.of_str("something else\n").view_of()).runs == 0
+        assert Memory.read([]).runs == 0
+    }
+}
+
+test "when there are too many, the reason is kept" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let text = std.bytes.Bytes.new()
+        for i in 0u64..60 { text.push_str("loading the ${["red", "green", "blue"][i % 3]} part of ${["alpha", "beta", "gamma", "delta"][i % 4]} ${["x", "y", "z", "w", "v"][i % 5]}\n") }
+        text.push_str("TypeError: basket is undefined\n    at pay (shop.js:3)\n")
+        let got = news_in(Memory.new(), text.into_str_lossy(), 3)
+        assert got.contains("TypeError: basket is undefined")
+    }
+}
+
+test "colours and overdrawn lines are cleaned" {
+    let raw = lines_of("\x1b[31mred\x1b[0m\n10%\r50%\r100%\ndos\r\nplain\n\x1b]0;title\x07after\n")
+    match clean(raw.view_of()) {
+        .Some(c) => { assert c.into_str_lossy().eq("red\n100%\ndos\nplain\nafter\n") },
+        .None => { assert false },
+    }
+    assert clean(std.bytes.of_str("nothing to do\n").view_of()) is .None
+}
+
+test "GitHub's time in front of a line goes away" {
+    let raw = lines_of("2026-12-30T06:43:11.1234567Z npm test\n2026-12-30T06:43:12.0000000Z \nno time here\n")
+    assert unstamp(raw.view_of()).into_str_lossy().eq("npm test\n\nno time here\n")
+}
+
+test "the address of a run" {
+    let (id, repo) = run_in("https://github.com/anomalyco/blood/actions/runs/1234/job/99?pr=1")
+    assert id.eq("1234")
+    assert repo.eq("anomalyco/blood")
+    let (none, _) = run_in("main")
+    assert none.eq("")
+}

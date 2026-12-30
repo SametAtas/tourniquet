@@ -105,6 +105,7 @@ pub fn ci(what: str, style: Style) -> u8 needs { std.sys.Stdio, std.sys.Env, std
         let r = rows[i]
         if r.len() < 5 { continue }
         let bad = h.ask("actions/runs/${r[0]}/jobs?per_page=100", ".jobs[]|select(.conclusion==\"failure\")|\"\\(.id)\\t\\(.name)\"")? ?? []
+        if bad.len() == 0 { out.push_str("${r[4]}, run ${r[2]}: no failed job\n"); continue }
         let good: Vec<Vec<str>> = []
         let ids = h.ask("actions/workflows/${r[1]}/runs?status=success&per_page=${LEARN}", ".workflow_runs[]|\"\\(.id)\"")? ?? []
         for j in 0..ids.len() {
@@ -132,5 +133,5 @@ pub fn ci(what: str, style: Style) -> u8 needs { std.sys.Stdio, std.sys.Env, std
         }
     }
     std.sys.Stdio.write_out(out)?
-    1
+    if told == 0 { 0 } else { 1 }
 }
